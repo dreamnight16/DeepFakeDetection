@@ -215,11 +215,12 @@ def identities(path, keys):
         return {key: sha256(handle[key].tobytes()).hexdigest() for key in keys}
 
 
-def summarize(folder, jobs, arms, seed, keys):
+def summarize(folder, jobs, arms, seed, keys, *, comparisons=None):
     rows, datasets, checks, matched, intervals = [], [], [], [], []
     estimates = {}
     anchor_train = jobs[f"train:B00:{seed}"].get("folder")
-    baseline = read(anchor_train / "training_protocol.json") if anchor_train else {}
+    baseline = (read(anchor_train / "training_protocol.json")
+                if anchor_train and (anchor_train / "training_protocol.json").is_file() else {})
     anchor_eval = jobs[f"eval:B00:{seed}"].get("folder")
     reference_frames, reference_videos = {}, {}
     if jobs[f"eval:B00:{seed}"]["status"] == "OK":
@@ -265,7 +266,8 @@ def summarize(folder, jobs, arms, seed, keys):
                                     for key, job in jobs.items() if key.startswith(("asset:", "mechanism:"))])
     atomic_json(folder / "matched_ffpp.json", matched)
 
-    comparisons = {f"{a}-{b}": ((a, b),) for a, b in PAIRS} | CONTRASTS
+    if comparisons is None:
+        comparisons = {f"{a}-{b}": ((a, b),) for a, b in PAIRS} | CONTRASTS
     for name, terms in comparisons.items():
         row = {"seed": seed, "contrast": name, "terms": str(terms), "resamples": BOOTSTRAPS}
         try:
@@ -275,7 +277,7 @@ def summarize(folder, jobs, arms, seed, keys):
         intervals.append(row)
     table(folder / "paired_bootstrap.csv", intervals)
     aligned = all(all(v for k, v in row.items() if k not in ("arm", "seed")) for row in checks)
-    complete = (len(datasets) == 184 and all(job["status"] == "OK" for job in jobs.values())
+    complete = (len(datasets) == len(arms) * len(TEST_DS) and all(job["status"] == "OK" for job in jobs.values())
                 and aligned and all(row["status"] == "OK" for row in intervals))
     atomic_json(folder / "completion.json", {"status": "COMPLETE" if complete else "INCOMPLETE",
                 "protocol_aligned": aligned, "configured_evaluations": len(arms),

@@ -304,10 +304,10 @@ def ready_for(key, dependencies, jobs):
 
 
 def schedule(folder, gpus, args, *, graph=None, initial=None, entrypoint=__file__, task_factory=new_task,
-             validate_cached=None):
+             validate_cached=None, task_lookup=task_status):
     if graph is None:
         graph = plan()
-    jobs = {key: task_status(folder, key) for key in graph}
+    jobs = {key: task_lookup(folder, key) for key in graph}
     jobs.update(initial or {})
     if validate_cached is not None:
         for key, dependencies in graph.items():
