@@ -1,6 +1,7 @@
 """Shared measurements for E1201 baseline capability experiments."""
 
 from pathlib import Path
+import random
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
@@ -30,7 +31,16 @@ def source_loader(config, records=None, dataset=TRAIN_DS):
     from e0924_export import strict_loader
     from experiment_utils import get_data_loader
 
-    ds = get_data_loader(config, dataset).dataset
+    # Native evaluation reseeds before each dataset. Its constructor shuffles frame rows.
+    # Preserve the caller's RNG stream across this read-only measurement.
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    try:
+        random.seed(config["manualSeed"])
+        np.random.seed(config["manualSeed"])
+        ds = get_data_loader(config, dataset).dataset
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
     return strict_loader(ds, config["test_batchSize"], records)
 
 

@@ -4,10 +4,10 @@ import numpy as np
 from scipy.ndimage import label
 from scipy.special import expit
 
-from e1201_capabilities import (comparison, finish_study, fit_head, fold_manifest, reference_scores, save_scores,
+from e1201_capabilities import (comparison, finish_study, fit_head, reference_scores, save_scores,
                                 score_batches, join_rows, source_loader)
 from e1201_eval import same_rows, load_rows
-from e1201_protocol import FULL, SEED, TEST_DS, TRAIN_DS
+from e1201_protocol import FULL, SEED, TEST_DS, TRAIN_DS, fold_manifest
 from g21.io import atomic_json
 
 
