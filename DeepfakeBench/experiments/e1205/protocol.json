@@ -1,5 +1,4 @@
 {
-  "archive_id": "0d416336b15ac1f92462",
   "source_seed": 1024,
   "selection": {"dataset": "Celeb-DF-v2", "metric": "frame_auc"},
   "folds": ["FF-DF", "FF-F2F", "FF-FS", "FF-NT", "ALL"],
@@ -7,7 +6,5 @@
   "epochs": [0, 5, 10],
   "external_six": ["WDF", "FFIW", "DeepFakeDetection", "DFDC", "DFDCP", "DeeperForensics-1.0"],
   "capabilities": ["representation", "adaptation", "evidence_probe", "spatial"],
-  "first_capability_fold": "FF-NT",
-  "p1_seed": 2025,
-  "confirmation_seed": 2026
+  "first_capability_fold": "FF-NT"
 }

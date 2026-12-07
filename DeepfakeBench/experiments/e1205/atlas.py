@@ -1,4 +1,4 @@
-"""Offline E1205 error atlas from registered E1201 native predictions."""
+"""Offline E1205 error atlas from this run's native B00 predictions."""
 import argparse
 import csv
 import gzip
@@ -13,8 +13,6 @@ import numpy as np
 
 DATASETS = ("WDF", "DFDC", "FFIW", "DFDCP", "DeepFakeDetection", "DeeperForensics-1.0",
             "FaceForensics++", "Celeb-DF-v2")
-FOLDS = ("ALL",)  # Only the historical all-method B00 used CDF-v2 selection.
-RULES = ("H8-matched", "L8-matched", "H8-off", "L8-off")
 ATTRS = ("luminance", "contrast", "mean_gradient")
 esc = html.escape
 
@@ -84,39 +82,16 @@ def load_dataset(folder):
     return f, np.array(ids), indices, scores, labels, counts
 
 
-def registered(root, arm):
-    with (root / "main_seed1024.csv").open(encoding="utf-8-sig", newline="") as stream:
-        records = [r for r in csv.DictReader(stream) if r["arm"] == arm and r["evaluation_status"] == "OK"]
-    if len(records) != 1:
-        raise ValueError(f"Missing/ambiguous registered evaluation for {arm} in {root}")
-    row = records[0]
-    trained = read(root / "seed1024" / arm / "train" / PurePosixPath(row["train_dir"]).name / "training.json")
-    if trained.get("selection_dataset") != "Celeb-DF-v2" or trained.get("checkpoint_sha256") != row["checkpoint_sha256"]:
-        raise ValueError(f"{arm}: expected matching CDF-v2 training and prediction records")
-    attempt = root / "seed1024" / arm / "eval" / PurePosixPath(row["eval_dir"]).name
-    if not available(attempt / "checkpoint.json"):
-        if any(available(attempt/ds/"frames.npz") or available(attempt/ds/"videos.npz") for ds in DATASETS):
-            raise ValueError(f"Available predictions lack a checkpoint identity in {attempt}")
-        return attempt, row["checkpoint_sha256"]
-    digest = read(attempt / "checkpoint.json")["sha256"]
-    if digest != row["checkpoint_sha256"]:
-        raise ValueError(f"Checkpoint mismatch in {attempt}")
-    return attempt, digest
-
-
-def alternatives(root, baseline_digest):
-    result = {}
-    folders = sorted((root / "analyses/mechanism/B00-input_1024").glob("attempt_*"))
-    matching = [d for d in folders if available(d / "checkpoint.json")
-                and read(d / "checkpoint.json")["sha256"] == baseline_digest
-                and available(d / "task.json") and read(d / "task.json")["status"] == "OK"]
-    if len(matching) > 1:
-        raise ValueError("Ambiguous successful mechanism attempts")
-    if matching:
-        result.update({name: matching[0] / name for name in RULES})
-    for arm in ("H8", "L8", "F-between", "F-perm"):
-        result["train_" + arm] = registered(root, arm)[0]
-    return result
+def current_eval(registry, attempt, fold, arm):
+    """Bind predictions to a completed training attempt and its registered fold."""
+    from replay import cdf_source, cdf_reference_meta
+    record = cdf_source(registry, fold, Path(attempt).resolve(), arm)
+    if record["seed"] != 1024 or not record.get("e1205_input_identity"):
+        raise ValueError("Expected a current registered E1205 seed-1024 attempt")
+    evaluation = Path(record["reference_dir"]).resolve()
+    if evaluation != Path(attempt).resolve()/"eval_cdf" or not cdf_reference_meta(record):
+        raise ValueError("Missing the selected checkpoint's native evaluation")
+    return record
 
 
 def alternative_scores(attempts, dataset, ids, labels, counts):
@@ -139,8 +114,8 @@ def alternative_scores(attempts, dataset, ids, labels, counts):
     return result
 
 
-def ff_metadata(archive, fold):
-    test = read(archive / "inputs" / fold / "manifest.json")["test"]
+def ff_metadata(registry, fold):
+    test = read(registry / "inputs" / fold / "manifest.json")["test"]
     methods, pairs = {}, {}
     for method, records in test.items():
         for real, row in zip(test["FF-real"], records, strict=True):
@@ -237,7 +212,7 @@ def summary(rows):
                 groups={k:int(v.sum()) for k,v in groups(y,p).items()})
 
 
-def feature_rows(path, checkpoint_sha256):
+def feature_rows(path, checkpoint_sha256, fold):
     if path is None:
         return {}
     out = {}
@@ -252,7 +227,7 @@ def feature_rows(path, checkpoint_sha256):
                 raise ValueError(f"Expected columns {required}")
             receipt = read(file.parent / "report.json")
             for r in reader:
-                if r["fold"] != "ALL":
+                if r["fold"] != fold:
                     continue
                 if receipt.get("checkpoint") != checkpoint_sha256 or any(k.startswith("ffval_") for k in r):
                     raise ValueError(f"Frame features do not belong to this CDF-v2 B00: {file}")
@@ -325,7 +300,7 @@ def card(i, level, group, rule, data):
             + "</section>"), im is not None
 
 
-def run_slice(args, archive, fold, dataset, eval_dir, attempts, methods, pairs, features, dest):
+def run_slice(args, fold, dataset, eval_dir, attempts, methods, pairs, features, dest):
     folder = eval_dir / dataset
     if not available(folder / "frames.npz"):
         return {"status":"missing", "reason": f"原始 B00 帧预测缺失或零字节　{folder / 'frames.npz'}"}
@@ -342,11 +317,9 @@ def run_slice(args, archive, fold, dataset, eval_dir, attempts, methods, pairs, 
         for rows, key in ((fi,"frame_auc"),(vi,"video_auc_fullpath")):
             np.testing.assert_allclose(rows["auc"], original[key], atol=1e-8, rtol=1e-8)
     else:
-        with (archive / "ffpp_methods.csv").open(encoding="utf-8-sig") as stream:
-            observed = [float(r["auc"]) for r in csv.DictReader(stream)
-                        if (r["arm"],r["fold"],r["method"]) == ("B00",fold,fold)]
-        if len(observed)!=1 or not np.isclose(observed[0],vi["auc"],rtol=1e-8,atol=1e-8):
-            raise ValueError(f"{fold} held-out AUC differs from registered result")
+        observed = read(eval_dir / "held_out.json")
+        if observed["method"] != fold or not np.isclose(observed["video_auc"],vi["auc"],rtol=1e-8,atol=1e-8):
+            raise ValueError(f"{fold} held-out AUC differs from this run's registered evaluation")
     variants = {k:v[ind] for k,v in variants.items()}
     f = {k:v[frames_selected] for k,v in f.items()}
     pos = {str(k): i for i,k in enumerate(vi["id"])}
@@ -404,7 +377,7 @@ def run_slice(args, archive, fold, dataset, eval_dir, attempts, methods, pairs, 
     body = [f"<header><a href='../../index.html'>← 全部数据集</a><h1>{esc(dataset)} · {esc(fold)}</h1></header>",
             "<p>按组内固定散列抽样、中位分数、极端分数各取一例。同一样本可满足多个错误定义。概率 ≥0.5 判假。"
             "高置信使用 ≤0.1 或 ≥0.9，边界范围为 0.4–0.6。横条依帧号排列。</p>",
-            "<p>H8/L8-off 为固定 B00 的直接关闭，matched 为匹配干预强度。train_ 表示独立重训后同协议选点。"
+            "<p>train_ 表示同折、同种子的独立训练，使用相同的选点协议。"
             "逐视频阈值翻转与 AUC 排序变化分别解释。</p>"]
     for level, rows in (("视频",vi),("帧",fi)):
         body.append(f"<h2>{level}案例</h2>")
@@ -432,7 +405,7 @@ def page(title,body):
 
 def overview(args, results):
     body = ["<header><h1>B00 判错了哪些样本？</h1><p>E1205 · 基线错误样本图册　种子 1024</p></header>",
-            "<p>此页对应全四法 B00，按 Celeb-DF-v2 帧 AUC 选点。点开库名查看视频与帧的案例、"
+            "<p>此页使用本轮 seed 1024 的 B00，按 Celeb-DF-v2 帧 AUC 选点。点开库名查看视频与帧的案例、"
             "配对信息、帧序列和干预前后分数。选点相关的 CDF 与源域 FF++ 各自单列。</p>",
             "<p>FN 为假判真，FP 为真判假。真实排名按同库同粒度计算，平局计半；假样本真实排名的均值等于 AUC。</p>"]
     rgb_total=sum(item.get("image_cards",0) for item in results.values())
@@ -474,34 +447,42 @@ def overview(args, results):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive",type=Path,required=True)
-    parser.add_argument("--out",type=Path,required=True)
-    parser.add_argument("--rgb-root",type=Path,help="root containing FaceForensics++, WDF, etc.")
-    parser.add_argument("--attributes",action="store_true",help="compute frame proxies and within-dataset group statistics")
-    parser.add_argument("--features",type=Path,help="optional per-frame CSV keyed by fold,dataset,path plus numeric columns, or directory of atlas_features.csv files")
+    parser.add_argument("--registry", type=Path, required=True)
+    parser.add_argument("--training", type=Path, required=True, help="completed B00 attempt")
+    parser.add_argument("--compare", type=Path, action="append", default=[], help="same-fold candidate attempt")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--rgb-root", type=Path)
+    parser.add_argument("--attributes", action="store_true")
+    parser.add_argument("--features", type=Path, help="CDF-selected per-frame features")
     args = parser.parse_args()
-    if args.out.resolve().is_relative_to(args.archive.resolve()):
-        parser.error("Use an output directory outside the read-only E1201 archive")
-    if args.rgb_root and not args.rgb_root.is_dir():
-        parser.error("RGB root does not exist")
-    if args.attributes and not args.rgb_root:
-        parser.error("--attributes requires --rgb-root")
-    features=feature_rows(args.features, registered(args.archive, "B00")[1])
-    results={}
+    registry = args.registry.resolve()
+    fold = read(args.training/"training.json")["fold"]
+    source = current_eval(registry,args.training,fold,"B00")
+    evaluation = Path(source["reference_dir"])
+    if args.out.resolve().is_relative_to(registry) or evaluation.is_relative_to(args.out.resolve()):
+        parser.error("Use an output directory separate from evaluation inputs")
+    if args.attributes and (not args.rgb_root or not args.rgb_root.is_dir()):
+        parser.error("--attributes requires a readable --rgb-root")
+    comparisons = {}
+    for attempt in args.compare:
+        arm = read(attempt/"training.json")["arm"]
+        key = "train_" + arm
+        if arm == "B00" or key in comparisons:
+            parser.error("Choose distinct candidate arms")
+        rec = current_eval(registry,attempt,fold,arm)
+        comparisons[key] = Path(rec["reference_dir"])
+    features = feature_rows(args.features,source["checkpoint_sha256"],fold)
+    methods, pairs = ff_metadata(registry,fold)
+    results = {}
     args.out.mkdir(parents=True,exist_ok=True)
-    for fold in FOLDS:
-        root = args.archive if fold=="ALL" else args.archive/"leave_one_out"/fold
-        ev,digest = registered(root,"B00")
-        attempts = alternatives(root,digest) if any(available(ev/ds/"frames.npz") for ds in DATASETS) else {}
-        methods,pairs = ff_metadata(args.archive,fold)
-        for ds in DATASETS if fold=="ALL" else ["FaceForensics++"]:
-            key=f"{fold}/{ds}"
-            print(key,flush=True)
-            result=run_slice(args,args.archive,fold,ds,ev,attempts,methods if ds=="FaceForensics++" else {},
-                             pairs if ds=="FaceForensics++" else {},features,args.out/key)
-            results[key]={**result,"checkpoint_sha256":digest,"evaluation":str(ev)}
-    (args.out/"summary.json").write_text(json.dumps(results,indent=2,ensure_ascii=False),encoding="utf-8")
-    (args.out/"index.html").write_text(overview(args,results),encoding="utf-8")
+    for ds in DATASETS if fold=="ALL" else ("FaceForensics++",):
+        key = f"{fold}/{ds}"
+        result = run_slice(args,fold,ds,evaluation,comparisons,methods if ds=="FaceForensics++" else {},
+                           pairs if ds=="FaceForensics++" else {},features,args.out/key)
+        results[key] = {**result,"checkpoint_sha256":source["checkpoint_sha256"],
+                        "e1205_input_identity":source["e1205_input_identity"],"evaluation":str(evaluation)}
+    (args.out/"summary.json").write_text(json.dumps(results,indent=2,ensure_ascii=False),encoding="utf8")
+    (args.out/"index.html").write_text(overview(args,results),encoding="utf8")
 
 
 if __name__=="__main__":

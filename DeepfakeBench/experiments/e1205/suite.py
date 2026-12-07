@@ -21,7 +21,7 @@ BLOCKS = {
     "generator-transfer": (tuple(SPEC["folds"][:-1]), ("B00", "GeneratorCE")),
     "initial": (("ALL",), ("B00", "Early-easy", "Random-easy", "Focal", "F-between", "F-perm")),
     "transfer": (("FF-FS", "FF-NT"), ("B00", "F-between", "F-perm")),
-    "timing": (("ALL",), ("B00", "H8", "H8-future")),
+    "timing": (("ALL",), ("B00", "H8", "L8", "H8-future")),
     "directions": (("ALL",), ("B00", "Easy-raw", "Easy-pair",
                                "Easy-random-samples", "Easy-random-directions")),
     "confirm-family": (tuple(SPEC["folds"]), ("B00", "F-between", "F-perm")),
@@ -52,42 +52,48 @@ def eval_complete(folder, record, selection):
                (f.suffix != ".npz" or zipfile.is_zipfile(f)) for f in files)
 
 
-def run(args, tasks=None):
+def prepare_inputs(args):
+    from prepare import initialize
+    initialize(args.registry,args.rgb,args.metadata,args.clip)
+
+
+def train_and_evaluate(args, seed, fold, arm, env=None):
     from methods import NEW_BASES
-    from replay import configs, preflight
-    from g21.io import digest
-    run_root = args.archive.resolve()
-    receipt = args.out.resolve().parent / "replay" / "preflight.json"
-    expected = {"archive": str(run_root), "config": digest(configs(run_root,args)[1]),
-                "input_identity": read(run_root / "inputs.json")["input_identity"]}
-    if not receipt.is_file() or read(receipt) != expected:
-        atomic_json(receipt, preflight(run_root, args))
+    from study_results import generate_baseline_gallery
+
+    cmd = [sys.executable, str(HERE/"methods.py"), "train", "--registry", str(args.registry),
+           "--out", str(args.out), "--fold", fold, "--arm", arm, "--seed", str(seed)]
+    for opt in ("rgb", "clip", "metadata"):
+        value = getattr(args, opt)
+        if value:
+            cmd.extend(["--" + opt, str(value)])
+    if arm in NEW_BASES:
+        cmd.extend(["--bases", str(args.dynamics/fold/"input_bases")])
+    result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True, env=env)
+    folder = Path(result.stdout.strip().splitlines()[-1]).resolve()
+    rec = read(folder/"training.json")
+    if (rec["arm"],rec["fold"],rec["seed"]) != (arm,fold,seed):
+        raise ValueError("Trainer returned an unrelated attempt")
+    selected_cdf(rec)
+    if rec.get("e1205_input_identity") != read(args.registry/"inputs.json")["input_identity"]:
+        raise ValueError("Trainer returned a different input registration")
+    if not eval_complete(folder/"eval_cdf", rec, "cdf"):
+        subprocess.run([sys.executable,str(HERE/"methods.py"),"evaluate","--training",str(folder),
+                        "--selection","cdf"], check=True,env=env)
+    if arm == "B00":
+        generate_baseline_gallery(args.registry.resolve(),folder,fold)
+    return folder
+
+
+def run(args, tasks=None):
+    from study_results import write_index
+
+    prepare_inputs(args)
     attempts = {}
-    for fold, arm in (plan(args.block) if tasks is None else tasks):
+    for fold,arm in (plan(args.block) if tasks is None else tasks):
         print(f"Training or resuming {fold}/{arm}, seed={args.seed}", flush=True)
-        cmd = [sys.executable, str(HERE / "methods.py"), "train", "--archive", str(args.archive),
-               "--out", str(args.out), "--fold", fold, "--arm", arm, "--seed", str(args.seed)]
-        for opt in ("rgb", "clip", "metadata"):
-            value = getattr(args, opt)
-            if value:
-                cmd.extend(["--" + opt, str(value)])
-        if arm in NEW_BASES:
-            cmd.extend(["--bases", str(args.dynamics / fold / "input_bases")])
-        # methods.py validates the code/config signature before it reuses an attempt.
-        result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True)
-        folder = Path(result.stdout.strip().splitlines()[-1]).resolve()
-        rec = read(folder / "training.json")
-        if (rec["arm"], rec["fold"], rec["seed"]) != (arm, fold, args.seed):
-            raise ValueError("Trainer returned an unrelated attempt")
-        selected_cdf(rec)
-        if not eval_complete(folder / "eval_cdf", rec, "cdf"):
-            subprocess.run([sys.executable, str(HERE/"methods.py"), "evaluate", "--training", str(folder),
-                            "--selection", "cdf"], check=True)
-        from study_results import generate_baseline_gallery, write_index
-        if arm == "B00":
-            generate_baseline_gallery(run_root, folder, fold)
-        write_index(args.out.resolve())
-        attempts[fold,arm] = folder
+        attempts[fold,arm] = train_and_evaluate(args,args.seed,fold,arm)
+        write_index(args.out.resolve(),args.registry.resolve())
         print(f"Completed {fold} {arm} seed={args.seed}", flush=True)
     return attempts
 
@@ -101,7 +107,7 @@ def paired_scores(first, second, ds, manifest=None, fold=None):
         raise ValueError("Nonfinite prediction")
     if manifest is None:
         # Independent sampling across datasets, identical draws across arms for the same dataset.
-        d = paired_samples(a, b, np.random.default_rng(1205 + TEST_DS.index(ds)))
+        d = paired_samples(a, b, np.random.default_rng(1024 + TEST_DS.index(ds)))
         scores = [roc_auc_score(x["label"], x["prob_fake"]) for x in (a, b)]
         return scores[0], scores[1], np.asarray(d)
     groups, one = ff_scores(a, manifest["test"])
@@ -110,7 +116,7 @@ def paired_scores(first, second, ds, manifest=None, fold=None):
     methods = ["FF-real", *(SPEC["folds"][:-1] if fold == "ALL" else [fold])]
     y = np.repeat([int(m != "FF-real") for m in methods],len(groups))
     preds = [np.concatenate([v[m] for m in methods]) for v in (one, two)]
-    rng = np.random.default_rng(1205)
+    rng = np.random.default_rng(1024)
     # Common source-group order and common draws across the four leave-one-out folds.
     draws = rng.multinomial(len(group_names), np.full(len(group_names), 1/len(group_names)), size=2000)
     weights = np.tile(draws[:,inv], len(methods))
@@ -121,14 +127,15 @@ def paired_scores(first, second, ds, manifest=None, fold=None):
 def summarize(args):
     completed, status, rows = {}, [], []
     folded = defaultdict(list)
-    for task in sorted(args.out.glob("*/*/seed*/attempt_*/task.json")):
+    identity = read(args.registry/"inputs.json")["input_identity"]
+    for task in sorted(args.out.glob("*/*/seed1024/attempt_*/task.json")):
         folder = task.parent
         record_path = folder / "training.json"
         status.append({"attempt": str(folder), "state": read(task)["status"]})
         if not record_path.is_file() or read(task)["status"] != "OK":
             continue
         rec = read(record_path)
-        if rec.get("selection_protocol") != SELECTION_PROTOCOL:
+        if rec.get("selection_protocol") != SELECTION_PROTOCOL or rec.get("e1205_input_identity") != identity:
             status[-1]["state"] = "EXCLUDED_PREVIOUS_SELECTION_PROTOCOL"
             continue
         selected_cdf(rec)
@@ -149,7 +156,7 @@ def summarize(args):
     for (seed, fold, arm), (folder, rec) in completed.items():
         if arm == "B00":
             continue
-        manifest = fold_manifest(args.archive, fold)
+        manifest = fold_manifest(args.registry, fold)
         for ref in ("B00", *controls.get(arm, ())):
             if (seed,fold,ref) not in completed:
                 status.append({"attempt": str(folder), "state": "WAITING_FOR_" + ref})
@@ -179,7 +186,14 @@ def summarize(args):
                 if not eval_complete(p, rec, sel) or not eval_complete(q, base, sel):
                     status.append({"attempt": str(folder), "state": "WAITING_FOR_EVAL_" + sel})
                     continue
-                if read(p/"evaluation.json")["identities"] != read(q/"evaluation.json")["identities"]:
+                candidate = read(p/"evaluation.json")["identities"]
+                reference = read(q/"evaluation.json")["identities"]
+                # B00 folds evaluate every registered dataset; a held-out candidate
+                # evaluates only FF++. Compare the candidate's rows against the
+                # matching subset of the reference instead of requiring equal keys.
+                expected = {TRAIN_DS} if fold != "ALL" else set(TEST_DS)
+                if set(candidate) != expected or any(reference.get(name) != value
+                                                      for name, value in candidate.items()):
                     raise ValueError(f"Prediction identities differ in {p}, {q}")
                 if fold == "ALL":
                     independent = []
@@ -207,27 +221,13 @@ def summarize(args):
     summary = args.out / "cdf_v2_summary"
     if rows:
         csv_table(summary/"paired_results.csv", rows)
-        repeats = defaultdict(list)
-        for r in rows:
-            repeats[tuple(r[k] for k in ("fold","arm","reference","selection","dataset"))].append(r)
-        aggregate = []
-        for key, group in repeats.items():
-            if len(group) >= 2:
-                values = [r["delta_pp"] for r in group]
-                aggregate.append(dict(zip(("fold","arm","reference","selection","dataset"),key),
-                    seeds=",".join(str(r["seed"]) for r in group), mean_pp=np.mean(values),
-                    sd_between_seeds_pp=np.std(values,ddof=1), min_pp=min(values), max_pp=max(values)))
-        if aggregate:
-            csv_table(summary/"across_seeds.csv",aggregate)
     from g21.io import atomic_text
     if not rows:
         atomic_text(summary/"paired_results.csv", "seed,fold,arm,reference,selection,dataset,auc,reference_auc,delta_pp,low_pp,high_pp\n")
-    if not rows or not aggregate:
-        atomic_text(summary/"across_seeds.csv", "fold,arm,reference,selection,dataset,seeds,mean_pp,sd_between_seeds_pp,min_pp,max_pp\n")
     atomic_json(summary/"suite_status.json", {"selection_protocol": SELECTION_PROTOCOL,
                 "attempts": status, "paired_rows": len(rows)})
     from study_results import write_index
-    write_index(args.out.resolve())
+    write_index(args.out.resolve(),args.registry.resolve())
     return rows
 
 
@@ -235,16 +235,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action",choices=["plan","run","summary"])
     p.add_argument("--block",choices=BLOCKS,default="initial")
-    p.add_argument("--seed",type=int,default=SPEC["p1_seed"])
-    for option in ("archive","out","rgb","clip","metadata","dynamics"):
+    p.add_argument("--seed",type=int,default=1024,choices=(1024,))
+    for option in ("registry","out","rgb","clip","metadata","dynamics"):
         p.add_argument("--"+option,type=Path)
     args = p.parse_args()
     if args.action == "plan":
         for fold,arm in plan(args.block):
             print(f"{fold}\t{arm}\t{args.seed}")
         return
-    if args.out is None or args.archive is None or args.out.resolve().is_relative_to(args.archive.resolve()):
-        p.error("Provide a separate --out and the registered E1201 --archive")
+    if args.out is None or args.registry is None or args.out.resolve().is_relative_to(args.registry.resolve()):
+        p.error("Provide --registry for this E1205 run and a separate --out")
     if args.action == "run":
         if args.block == "directions" and not args.dynamics:
             p.error("directions needs --dynamics pointing to completed fold-local bases")

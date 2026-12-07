@@ -1,7 +1,6 @@
 """E1205 native training and checkpoint evaluation. Run --help for paths."""
 import argparse
 from datetime import datetime
-from hashlib import sha256
 from math import isfinite
 import os
 from pathlib import Path
@@ -15,11 +14,11 @@ sys.path[:0] = [str(HERE.parent), str(ROOT / "training")]
 from e1201_protocol import FULL, FOLDS, SEED, active, read, scope_dir
 from g21.io import atomic_json, digest, file_digest
 from run_g25 import TRAIN_DS, VAL_DS
+from prepare import FROZEN_BASES, basis_dir, registry_inputs
 
 NEW_BASES = ("Easy-raw", "Easy-pair", "Easy-random-samples", "Easy-random-directions", "Easy-delta")
 SELECTION_PROTOCOL = "cdf_v2_native_frame_auc_v1"
-HIST_BASES = ("H8", "F-between", "F-perm")
-ARMS = ("B00", "GeneratorCE", "Early-easy", "Random-easy", "Focal", "H8-future", *HIST_BASES, *NEW_BASES)
+ARMS = ("B00", "GeneratorCE", "Early-easy", "Random-easy", "Focal", "H8-future", *FROZEN_BASES, *NEW_BASES)
 
 
 def cdf_record(selection):
@@ -62,24 +61,26 @@ def require_hash(path, expected):
         raise ValueError(f"Content digest mismatch: {path}")
 
 
-def get_bases(args, manifest):
+def get_bases(args, manifest, inputs):
     name = "H8" if args.arm == "H8-future" else args.arm
-    if name not in (*NEW_BASES, *HIST_BASES):
+    if name not in (*NEW_BASES, *FROZEN_BASES):
         if args.bases:
             raise ValueError("Unconstrained model does not take a basis")
         return None
-    if args.bases:
+    if name in FROZEN_BASES:
+        root = basis_dir(args.registry, args.fold)
+        if args.bases and args.bases.resolve() != root:
+            raise ValueError("Frozen-CLIP bases must come from this registry")
+    elif args.bases:
         root = args.bases.resolve()
-    elif name in HIST_BASES:
-        parent = scope_dir(args.archive, args.fold) / "assets" / "paired"
-        valid = [p for p in parent.glob("attempt*") if (p / "complete.json").is_file()
-                 and (p / "task.json").is_file() and read(p / "task.json").get("status") == "OK"]
-        if len(valid) != 1:
-            raise ValueError(f"Specify --bases for intended completed fit under {parent}")
-        root = valid[0]
+        if not root.is_relative_to(args.registry.parent):
+            raise ValueError("Low-loss bases must be generated within this E1205 output root")
     else:
-        raise ValueError("Specify --bases pointing to the fold's dynamics input_bases directory")
+        raise ValueError("Specify --bases pointing to this run's fold-local input_bases directory")
     record = read(root / "complete.json")
+    if (record.get("e1205_input_identity") != inputs["input_identity"] or record.get("seed") != SEED
+            or record.get("fold") != args.fold):
+        raise ValueError("Basis does not match this E1205 registry, fold and training seed")
     if name in NEW_BASES:
         source_hash = record.get("checkpoint_sha256", "")
         if (record.get("selection_protocol") != SELECTION_PROTOCOL or record.get("fold") != args.fold
@@ -95,28 +96,31 @@ def get_bases(args, manifest):
 
 
 def setup(args):
-    args.archive = args.archive.resolve()
-    fold_root = scope_dir(args.archive, args.fold)
+    args.registry = args.registry.resolve()
+    fold_root = scope_dir(args.registry, args.fold)
     base, evaluation = [read(fold_root / "baseline" / str(SEED) / f"{phase}.json")
                         for phase in ("train", "eval")]
-    inputs = read(args.archive / "inputs.json")
-    manifest = args.archive / "inputs" / args.fold / "manifest.json"
+    inputs = registry_inputs(args.registry)
+    if args.seed != SEED or any(c.get("e1205_input_identity") != inputs["input_identity"] for c in (base, evaluation)):
+        raise ValueError("Expected this registry's seed-1024 B00 configuration")
+    manifest = args.registry / "inputs" / args.fold / "manifest.json"
     reg = read(manifest)
     if (reg["fold"] != args.fold or tuple(reg["methods"]) != active(args.fold)
             or digest(reg) != inputs["fold_manifests"][args.fold]):
         raise ValueError("Unregistered fold manifest")
     require_hash(manifest.parent / f"{TRAIN_DS}.json", reg["train_index_sha256"])
-    assets = get_bases(args, manifest)
-    paths = {key: str((override or Path(inputs["paths"][archived])).resolve())
-             for key, override, archived in (("dataset_json_folder", args.metadata, "metadata"),
-                                             ("clip_pretrained_path", args.clip, "clip"),
-                                             ("rgb_root_override", args.rgb, "rgb"))}
+    assets = get_bases(args, manifest, inputs)
+    paths = {}
+    for key, arg, role in (("dataset_json_folder", args.metadata, "metadata"),
+                           ("clip_pretrained_path", args.clip, "clip"), ("rgb_root_override", args.rgb, "rgb")):
+        path = Path(inputs["paths"][role])
+        if arg is not None and arg.resolve() != path:
+            raise ValueError(f"{role} differs from the registered path; initialize a new output directory")
+        paths[key] = str(path)
     for name in (TRAIN_DS, VAL_DS):
         require_hash(Path(paths["dataset_json_folder"]) / f"{name}.json", inputs["dataset_json_sha256"][name])
     for name, checksum in inputs["clip_sha256"].items():
         path = Path(paths["clip_pretrained_path"]) / name
-        if name.endswith(".json") and sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == checksum:
-            continue
         require_hash(path, checksum)
     first = reg["fit"][0]["frames"][0][0]["frames"][0].replace(chr(92), "/")
     if not (Path(paths["rgb_root_override"]) / first).is_file():
@@ -145,8 +149,8 @@ def train(args):
     from filelock import FileLock
     base, cfg, evaluation = setup(args)
     parent = args.out.resolve() / args.fold / args.arm / f"seed{args.seed}"
-    if parent.is_relative_to(args.archive):
-        raise ValueError("Output must be separate from E1201 archive")
+    if parent.is_relative_to(args.registry):
+        raise ValueError("Training output must be separate from the E1205 input registry")
     signature = digest({"cfg": cfg, "implementation": {p.name: file_digest(p) for p in
                         [HERE / name for name in ("methods.py", "method_native.py", "method_data.py",
                                                  "method_generator.py", "method_ops.py")] + [HERE.parent / "e1201_train.py",
@@ -194,6 +198,7 @@ def train(args):
                     raise ValueError(f"Empty epoch-{epoch} checkpoint")
             atomic_json(dest / "training.json", {"signature": signature, "fold": args.fold, "arm": args.arm,
                         "seed": args.seed, "selections": selections, "primary": "cdf",
+                        "e1205_input_identity": cfg["e1205_input_identity"], "registry": str(args.registry),
                         "selection_protocol": SELECTION_PROTOCOL,
                         **({"classes": cfg["e1205_classes"]} if args.arm == "GeneratorCE" else {}),
                         "wall_seconds": sum(e["wall_seconds"] for e in epochs),
@@ -227,8 +232,11 @@ def evaluate(args):
     del state
     evaluation = dest / ("eval_" + args.selection)
     evaluation.mkdir(exist_ok=True)
-    sets = TEST_DS if fold == FULL else [TRAIN_DS]
-    inputs = read(manifest.parents[2] / "inputs.json")
+    sets = TEST_DS if fold == FULL or record["arm"] == "B00" else [TRAIN_DS]
+    inputs = registry_inputs(manifest.parents[2])
+    if (record.get("seed") != SEED or record.get("e1205_input_identity") != inputs["input_identity"]
+            or training.get("e1205_input_identity") != inputs["input_identity"]):
+        raise ValueError("Checkpoint does not belong to this E1205 registry and seed")
     for name in sets:
         require_hash(Path(config["dataset_json_folder"]) / f"{name}.json", inputs["dataset_json_sha256"][name])
     registered = read(manifest)
@@ -252,10 +260,10 @@ def main():
     sub = parser.add_subparsers(required=True)
     for kind in ("preflight", "train"):
         p = sub.add_parser(kind)
-        p.add_argument("--archive", required=True, type=Path)
+        p.add_argument("--registry", required=True, type=Path)
         p.add_argument("--out", type=Path, required=kind == "train")
         p.add_argument("--arm", choices=ARMS, required=True)
-        p.add_argument("--seed", type=int, default=2025)
+        p.add_argument("--seed", type=int, choices=(SEED,), default=SEED)
         p.add_argument("--fold", choices=FOLDS, default=FULL)
         for opt in ("bases", "metadata", "rgb", "clip"):
             p.add_argument("--" + opt, type=Path)
@@ -264,11 +272,6 @@ def main():
     p.add_argument("--training", type=Path, required=True, help="completed attempt directory")
     p.add_argument("--selection", choices=("cdf",), default="cdf")
     p.set_defaults(action=evaluate)
-    p = sub.add_parser("generator-baseline", help="audit class labels and profile archived B00 by FF++ method")
-    p.add_argument("--archive",type=Path,required=True)
-    p.add_argument("--out",type=Path,required=True)
-    from method_generator import archived_baseline
-    p.set_defaults(action=archived_baseline)
     args = parser.parse_args()
     args.action(args)
 

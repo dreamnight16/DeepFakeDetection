@@ -1,4 +1,4 @@
-"""E1205 archive inventory, common-epoch replay and recovery of E1201 capability jobs."""
+"""Replay current E1205 training checkpoints and measure frozen readouts."""
 import argparse
 import csv
 from collections import Counter
@@ -6,87 +6,57 @@ from datetime import datetime
 from pathlib import Path
 import sys
 import traceback
-from types import SimpleNamespace
 import zipfile
 
 HERE = Path(__file__).resolve().parent
 BENCH = HERE.parents[1]
 sys.path[:0] = [str(HERE.parent), str(BENCH / "training")]
-from e1201_protocol import active, fold_manifest, model_task, read
+from e1201_protocol import SEED, fold_manifest, read
 from g21.io import atomic_json, digest, file_digest
 from run_g25 import TEST_DS, TRAIN_DS, VAL_DS
-from methods import SELECTION_PROTOCOL as CDF_PROTOCOL, cdf_record, selected_cdf
+from methods import SELECTION_PROTOCOL as CDF_PROTOCOL, selected_cdf
 
 SPEC = read(HERE / "protocol.json")
 
 
-def local(run, recorded):
-    # Recover the exact attempt from the queue, including archives moved between hosts.
-    parts = str(recorded).replace(chr(92), "/").split("/")
-    if parts.count(run.name) != 1:
-        raise ValueError(f"Unknown archived path {recorded}")
-    suffix = parts[parts.index(run.name) + 1:]
-    if not suffix or ".." in suffix:
-        raise ValueError(f"Invalid archive member {recorded}")
-    return run.joinpath(*suffix)
-
-
-def job(run, key):
-    row = read(run / "queue.json")[key]
-    if row["status"] != "OK":
-        raise ValueError(f"Archived job {key} has status {row['status']}")
-    return local(run, row["folder"])
-
-
-
 def cdf_source(run, fold, attempt=None, arm="B00"):
-    """Resolve an actual CDF-selected checkpoint, without reading any alternate selection."""
-    manifest = run / "inputs" / fold / "manifest.json"
-    if attempt is None and fold != "ALL":
-        raise ValueError(f"{fold}: E1201 did not select on CDF-v2. Supply --cdf-training with a completed E1205 B00 attempt.")
+    """Bind the selected native checkpoint to this registry and training attempt."""
     if attempt is None:
-        folder = job(run, model_task("train", fold, arm))
-        record = read(folder / "training.json")
-        selection = cdf_record(record)
-        cfg_file = folder / "train_config.json"
-        if (record["seed"] != 1024 or tuple(record["methods"]) != tuple(active(fold))
-                or file_digest(cfg_file) != record["config_sha256"]):
-            raise ValueError("Historical training record/config mismatch")
-        path = local(run, selection["checkpoint"])
-        ref = job(run, model_task("eval", fold, arm))
-    else:
-        folder = Path(attempt).resolve()
-        record = read(folder / "training.json")
-        if read(folder/"task.json")["status"] != "OK":
-            raise ValueError("Expected a completed E1205 training record")
-        selection = selected_cdf(record)
-        cfg_file = folder / "resolved_train_config.json"
-        # Bind a relocated checkpoint to its exact native_logs member in this attempt.
-        parts = selection["checkpoint"].replace(chr(92), "/").split("/")
-        if parts.count("native_logs") != 1 or ".." in parts:
-            raise ValueError("Unexpected native CDF checkpoint member")
-        path = folder.joinpath(*parts[parts.index("native_logs"):])
-        ref = folder / "eval_cdf"
-    cfg = read(cfg_file)
-    if ((record["arm"],record["fold"]) != (arm,fold) or cfg["e1201_fold"] != fold or
-            cfg["e1201_selection"] != VAL_DS or cfg["manualSeed"] != record["seed"] or
-            cfg["e1201_manifest_sha256"] != file_digest(manifest) or
-            (attempt is not None and cfg.get("e1205_selection_protocol") != CDF_PROTOCOL)):
-        raise ValueError("Checkpoint selection, seed, model or fold mismatch")
-    return {**{k:selection[k] for k in ("checkpoint_sha256","epoch","iteration","step","selection_dataset","frame_auc")},
-            "selection_protocol":CDF_PROTOCOL, "point":"cdf_best", "checkpoint":str(path), "seed":record["seed"],
-            "fold":fold, "arm":arm, "training_dir":str(folder), "reference_dir":str(ref),
-            "historical":attempt is None}
+        raise ValueError("Supply --cdf-training for this fold and arm")
+    registered = read(run / "inputs.json")
+    if registered.get("registry_version") != "E1205-native-v1":
+        raise ValueError("Expected the current E1205 native registry")
+    folder = Path(attempt).resolve()
+    manifest = run / "inputs" / fold / "manifest.json"
+    cfg = read(folder / "resolved_train_config.json")
+    record = read(folder / "training.json")
+    identity = registered["input_identity"]
+    if (read(folder / "task.json")["status"] != "OK" or record.get("e1205_input_identity") != identity
+            or cfg.get("e1205_input_identity") != identity
+            or (record["arm"], record["fold"], record["seed"]) != (arm, fold, SEED)
+            or (cfg["e1205_arm"], cfg["e1201_fold"], cfg["manualSeed"]) != (arm, fold, SEED)
+            or cfg["e1201_selection"] != VAL_DS or cfg.get("e1205_selection_protocol") != CDF_PROTOCOL
+            or cfg["e1201_manifest_sha256"] != file_digest(manifest)
+            or digest(read(manifest)) != registered["fold_manifests"][fold]):
+        raise ValueError("Training attempt does not match the registered fold, arm, seed or input identity")
+    selection = selected_cdf(record)
+    parts = selection["checkpoint"].replace(chr(92), "/").split("/")
+    if parts.count("native_logs") != 1 or ".." in parts:
+        raise ValueError("Unexpected native CDF checkpoint member")
+    path = folder.joinpath(*parts[parts.index("native_logs"):])
+    return {**selection, "selection_protocol":CDF_PROTOCOL, "point":"cdf_best", "checkpoint":str(path),
+            "seed":SEED, "fold":fold, "arm":arm, "training_dir":str(folder),
+            "reference_dir":str(folder / "eval_cdf"), "e1205_input_identity":identity}
 
 
 def cdf_reference_meta(record):
     folder = Path(record["reference_dir"])
-    if not (folder/"evaluation.json").exists() and not record["historical"]:
+    provenance_path = folder / "checkpoint.json"
+    if not provenance_path.is_file():
         return None
-    provenance = read(folder / "checkpoint.json")
-    key = "sha256" if record["historical"] else "checkpoint_sha256"
-    if provenance[key] != record["checkpoint_sha256"]:
-        raise ValueError("CDF reference belongs to a different checkpoint")
+    provenance = read(provenance_path)
+    if provenance.get("checkpoint_sha256") != record["checkpoint_sha256"]:
+        raise ValueError("Current CDF evaluation and selected checkpoint disagree")
     return read(folder / "evaluation.json")
 
 
@@ -106,81 +76,6 @@ def csv_table(path, rows):
     writer.writeheader()
     writer.writerows(rows)
     atomic_text(path, stream.getvalue())
-
-
-def inventory(run, dest):
-    jobs = read(run / "queue.json")
-    files, checkpoints, selected = [], [], []
-    excluded_loo = 0
-    for key, request in jobs.items():
-        if not key.startswith("eval:") or request["status"] != "OK":
-            continue
-        _, tag, seed = key.split(":")
-        if "--" in tag:
-            excluded_loo += 1
-            continue
-        selected_record = cdf_source(run, "ALL", arm=tag)
-        cdf_reference_meta(selected_record)
-        folder = local(run, request["folder"])
-        for name in TEST_DS:
-            files.append(dict(model=tag, seed=seed, dataset=name, selection_protocol=CDF_PROTOCOL, **{
-                level: checkpoint_state(folder / name / f"{level}.npz") for level in ("frames", "videos")}))
-    for arm in SPEC["trajectory_arms"]:
-        folder = job(run, model_task("train", "ALL", arm))
-        rec = cdf_source(run,"ALL",arm=arm)
-        ckpt = Path(rec["checkpoint"])
-        checkpoints.append(dict(arm=arm, point="cdf_best", epoch=rec["epoch"], state=checkpoint_state(ckpt),
-                                bytes=ckpt.stat().st_size if ckpt.is_file() else 0,
-                                sha_matches=ckpt.is_file() and file_digest(ckpt) == rec["checkpoint_sha256"]))
-        for ds, metric in cdf_reference_meta(rec)["datasets"].items():
-            selected.append(dict(arm=arm, selection=CDF_PROTOCOL, epoch=rec["epoch"], step=rec["step"],
-                                 dataset=ds, video_auc=metric["video_auc_fullpath"]))
-        for epoch in SPEC["epochs"]:
-            path = folder / f"epoch_{epoch}.pth"
-            checkpoints.append(dict(arm=arm, point="epoch_end", epoch=epoch, state=checkpoint_state(path),
-                                    bytes=path.stat().st_size if path.is_file() else 0, sha_matches=None))
-    csv_table(dest / "prediction_inventory.csv", files)
-    csv_table(dest / "checkpoint_inventory.csv", checkpoints)
-    csv_table(dest / "selection.csv", selected)
-    settings = read(run / "settings.json")
-    report = {"archive": str(run), "selection_protocol":CDF_PROTOCOL, "excluded_non_cdf_loo_jobs":excluded_loo, "queue": dict(Counter(j["status"] for j in jobs.values())),
-              "main_status": read(run / "completion.json")["status"],
-              "study_status": read(run / "e1201_completion.json")["status"],
-              "df40": settings["df40_manifest"], "selop": settings["selop_exports"],
-              "predictions": {k: dict(Counter(r[k] for r in files)) for k in ("videos", "frames")},
-              "empty_video_with_frame_zip": sum(r["videos"] == "empty" and
-                 r["frames"] == "zip_directory_present" for r in files),
-              "full_epoch_checkpoints": dict(Counter(r["state"] for r in checkpoints if r["point"] == "epoch_end"))}
-    atomic_json(dest / "inventory.json", report)
-    return report
-
-
-def recover(run, dest):
-    """Reconstruct missing video aggregates only from a verified, complete frame export."""
-    from run_e1001 import save_npz
-    restored = []
-    for key, request in read(run / "queue.json").items():
-        if request["status"] != "OK" or not key.startswith("eval:") or "--" in key.split(":")[1]:
-            continue
-        selected_record = cdf_source(run, "ALL", arm=key.split(":")[1])
-        meta = cdf_reference_meta(selected_record)
-        folder = local(run, request["folder"])
-        for name in TEST_DS:
-            source = folder / name
-            if checkpoint_state(source / "videos.npz") == "zip_directory_present":
-                continue
-            if checkpoint_state(source / "frames.npz") != "zip_directory_present":
-                continue
-            _, videos = valid_reference(folder, name, meta)
-            target = dest / "recovered" / key.split(":")[1] / name
-            target.mkdir(parents=True, exist_ok=True)
-            save_npz(target / "videos.npz", videos)
-            restored.append({"job": key, "dataset": name, "video_count": len(videos["label"]),
-                             "video_auc": meta["datasets"][name]["video_auc_fullpath"],
-                             "source_sha256": file_digest(source / "frames.npz"),
-                             "recovered_sha256": file_digest(target / "videos.npz")})
-    atomic_json(dest / "recovered.json", restored)
-    return restored
 
 
 def matrix(*, include_development=False):
@@ -203,19 +98,6 @@ def configs(run, args):
     return cfgs
 
 
-def preflight(run, args):
-    from run_e1119 import input_identity
-    train, evaluation = configs(run, args)
-    raw = SimpleNamespace(clip_pretrained_path=evaluation["clip_pretrained_path"],
-                          rgb_root=evaluation["rgb_root_override"],
-                          dataset_json_folder=Path(evaluation["dataset_json_folder"]))
-    original = read(run / "inputs.json")
-    actual = input_identity(raw, train, evaluation)
-    if actual["input_identity"] != original["input_identity"]:
-        raise ValueError("RGB, metadata or CLIP fingerprint differs from E1201")
-    return {"archive": str(run), "config": digest(evaluation), "input_identity": actual["input_identity"]}
-
-
 def valid_reference(folder, name, expected):
     from e1201_eval import load_rows
     from e1119_eval import video_rows
@@ -231,61 +113,19 @@ def valid_reference(folder, name, expected):
     return frames, derived
 
 
-def reference(run, fold, cfg, record, folder):
-    """Rebuild from matching frames, or re-export the exact checkpoint if either level is damaged."""
-    from e1201_eval import evaluate, load_rows, same_rows
-    from run_e1001 import save_npz
-    from run_e1201 import load_verified
-    import numpy as np
-    from e1119_eval import means
+def reference_folder(record):
+    """Reuse native CDF predictions in place across all readouts."""
+    expected = cdf_reference_meta(record)
+    if expected is None:
+        raise ValueError("Complete the current B00 eval_cdf on all registered datasets first")
     base = Path(record["reference_dir"])
-    expected = cdf_reference_meta(record) or {"datasets": {}, "identities": {}}
-    native_ids = read(job(run, model_task("eval","ALL","B00"))/"evaluation.json")["identities"]
-    metrics, identities = {}, {}
-    model = None
+    if set(TEST_DS) - set(expected["datasets"]):
+        raise ValueError("Complete the current B00 eval_cdf on all registered datasets first")
     for name in TEST_DS:
-        out = folder / name
-        out.mkdir(parents=True, exist_ok=True)
-        if name in expected["datasets"] and checkpoint_state(base / name / "frames.npz") == "zip_directory_present":
-            frames, videos = valid_reference(base, name, expected)
-            if checkpoint_state(base / name / "videos.npz") == "zip_directory_present":
-                stored = load_rows(base / name / "videos.npz")
-                same_rows(stored, videos, ("video_id", "frame_count", "label"))
-                np.testing.assert_allclose(stored["prob_fake"], videos["prob_fake"], atol=1e-8)
-            save_npz(out / "frames.npz", frames)
-            save_npz(out / "videos.npz", videos)
-        else:
-            model = model if model is not None else load_verified(cfg, record)
-            evaluate(model, cfg, folder, [name])
-            current = read(folder / "evaluation.json")
-            if name not in expected["datasets"]:
-                expected["datasets"][name] = current["datasets"][name]
-                expected["identities"][name] = current["identities"][name]
-            valid_reference(folder, name, expected)
-        if native_ids[name] != expected["identities"][name]:
-            raise ValueError(f"Unexpected evaluation rows for {name}")
-        metrics[name], identities[name] = expected["datasets"][name], expected["identities"][name]
-        atomic_json(out / "metrics.json", metrics[name])
-    atomic_json(folder / "evaluation.json", {"status":"OK", "datasets":metrics, "identities":identities,
-                "selection_protocol":CDF_PROTOCOL, "checkpoint_sha256":record["checkpoint_sha256"], **means(metrics)})
-    return folder
-
-
-def shared_reference(run, fold, cfg, record, out):
-    from run_e1119 import lock
-    key = digest([CDF_PROTOCOL, record["checkpoint_sha256"], cfg, cdf_reference_meta(record), fold])
-    folder = out / "references" / fold / key
-    folder.mkdir(parents=True, exist_ok=True)
-    with lock(folder):
-        done = folder / "checksums.json"
-        if done.is_file():
-            hashes = read(done)
-            if hashes and all((folder/p).is_file() and file_digest(folder/p) == sha for p,sha in hashes.items()):
-                return folder
-        reference(run, fold, cfg, record, folder)
-        artifacts = [folder/"evaluation.json", *(folder/d/f for d in TEST_DS for f in ("frames.npz","videos.npz","metrics.json"))]
-        atomic_json(done, {p.relative_to(folder).as_posix():file_digest(p) for p in artifacts})
-    return folder
+        for level in ("frames","videos"):
+            if checkpoint_state(base / name / (level+".npz")) != "zip_directory_present":
+                raise ValueError(f"Damaged current reference {name}/{level}; rerun native evaluation")
+    return base
 
 
 def cross_method(run, fold, ref, output):
@@ -303,26 +143,18 @@ def cross_method(run, fold, ref, output):
 
 
 def checked_record(run, fold, arm, epoch=None, attempt=None):
-    if epoch is None:
-        record = cdf_source(run, fold, attempt, arm)
-        path = Path(record["checkpoint"])
-        if checkpoint_state(path) != "zip_directory_present" or file_digest(path) != record["checkpoint_sha256"]:
-            raise ValueError(f"Missing, damaged or changed CDF-best checkpoint: {path}")
-        return record
-    if attempt is not None:
-        raise ValueError("--cdf-training is for selected-checkpoint capability jobs")
-    folder = job(run, model_task("train", fold, arm))
-    rec = read(folder / "training.json")
-    if (rec["fold"], rec["arm"], rec["seed"], tuple(rec["methods"])) != (fold, arm, 1024, tuple(active(fold))):
-        raise ValueError("Mismatched historical training record")
-    if file_digest(folder / "train_config.json") != rec["config_sha256"]:
-        raise ValueError("Training config digest mismatch")
-    path = folder / f"epoch_{epoch}.pth"
-    if checkpoint_state(path) != "zip_directory_present":
-        raise ValueError(f"Missing or truncated PyTorch checkpoint {path}")
-    sha = file_digest(path)
-    return {"fold":fold,"arm":arm,"seed":rec["seed"],"epoch":epoch,"checkpoint":str(path),
-            "checkpoint_sha256":sha,"point":f"epoch_end_{epoch}", "selection_protocol":"fixed_epoch_diagnostic"}
+    rec = cdf_source(run, fold, attempt, arm)
+    if epoch is not None:
+        path = Path(rec["training_dir"]) / f"epoch_{epoch}.pth"
+        if checkpoint_state(path) != "zip_directory_present":
+            raise ValueError(f"Missing or truncated epoch checkpoint {path}")
+        return {k: rec[k] for k in ("arm","fold","seed","training_dir","reference_dir","e1205_input_identity")} | {
+                "epoch":epoch, "checkpoint":str(path), "checkpoint_sha256":file_digest(path),
+                "point":f"epoch_end_{epoch}", "selection_protocol":"fixed_epoch_diagnostic"}
+    path = Path(rec["checkpoint"])
+    if checkpoint_state(path) != "zip_directory_present" or file_digest(path) != rec["checkpoint_sha256"]:
+        raise ValueError(f"Missing, damaged or changed CDF-best checkpoint {path}")
+    return rec
 
 
 def execute(run, name, output, args):
@@ -338,11 +170,13 @@ def execute(run, name, output, args):
     if digest(manifest) != read(run / "inputs.json")["fold_manifests"][fold]:
         raise ValueError("Fold manifest changed")
     arm, epoch = (fields[1], int(fields[2])) if len(fields) == 3 else ("B00", None)
-    record = checked_record(run, fold, arm, epoch, args.cdf_training)
+    record = args.resolved_record
     atomic_json(output / "checkpoint.json", record)
     if kind == "epoch":
         model = load_verified(cfg, record)
-        baseline = read(job(run, model_task("eval", "ALL", "B00")) / "evaluation.json")
+        baseline = cdf_reference_meta(cdf_source(run, fold, args.cdf_training, arm))
+        if baseline is None:
+            raise ValueError("Complete the matched B00 CDF evaluation first")
         evaluate(model, cfg, output)
         if read(output / "evaluation.json")["identities"] != baseline["identities"]:
             raise ValueError("Epoch replay differs from B00 benchmark samples")
@@ -351,14 +185,16 @@ def execute(run, name, output, args):
         baseline = completed(args.out, f"epoch/B00/{epoch}")
         if baseline is None or read(baseline / "checkpoint.json")["checkpoint_sha256"] != record["checkpoint_sha256"]:
             raise ValueError("Complete matching native B00 epoch replay first")
-        assets = job(run, "asset:ALL")
-        if read(assets / "complete.json")["manifest"] != file_digest(run / "inputs/ALL/manifest.json"):
+        assets = args.bases
+        meta = read(assets / "complete.json")
+        if (meta.get("e1205_input_identity") != record["e1205_input_identity"] or
+            meta["manifest"] != file_digest(run / "inputs/ALL/manifest.json")):
             raise ValueError("Fixed intervention bases do not match manifest")
         fixed_update(load_verified(cfg, record), cfg, manifest, assets, baseline, output)
     else:
         from e1201_capabilities import adaptation, representation
         from e1201_evidence import evidence_probe, spatial
-        ref = shared_reference(run, fold, cfg, record, args.out)
+        ref = reference_folder(record)
         if kind == "representation":
             representation(run, fold, cfg, record, ref, output)
             cross_method(run, fold, ref, output)
@@ -419,25 +255,23 @@ def completed(out, name):
 
 def run_task(run, name, args):
     from run_e1119 import lock
-    cfg = configs(run, args)[1]
-    gate = read(args.out / "preflight.json")
-    if gate != {"archive": str(run), "config": digest(cfg), "input_identity": read(run/"inputs.json")["input_identity"]}:
-        raise ValueError("Run preflight with this archive and path configuration")
+    parts = name.split("/")
+    fold, arm, epoch = ("ALL",parts[1],int(parts[2])) if len(parts) == 3 else (parts[1],"B00",None)
+    args.resolved_record = checked_record(run, fold, arm, epoch, args.cdf_training)
+    identity = {"record":args.resolved_record, "cfg":configs(run, args)[1],
+                "bases":file_digest(args.bases/"complete.json") if args.bases else None,
+                "source":file_digest(__file__)}
+    signature = digest(identity)
     root = args.out / name
     root.mkdir(parents=True, exist_ok=True)
     with lock(root):
         prior = completed(args.out, name)
-        if prior:
-            if len(name.split("/")) == 3 and args.cdf_training is None:
-                return
-            if len(name.split("/")) == 2:
-                current = cdf_source(run, name.split("/")[1], args.cdf_training)
-                if current["checkpoint_sha256"] == read(prior/"checkpoint.json")["checkpoint_sha256"]:
-                    return
+        if prior and read(root / "state.json").get("signature") == signature:
+            return
         attempt = datetime.now().strftime("attempt_%Y%m%d_%H%M%S_%f")
         folder = root / attempt
         folder.mkdir()
-        state = {"status": "RUNNING", "attempt": attempt}
+        state = {"status": "RUNNING", "attempt": attempt, "signature":signature}
         atomic_json(root / "state.json", state)
         try:
             execute(run, name, folder, args)
@@ -492,32 +326,35 @@ def summarize(out):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=("inventory","recover","plan","preflight","run","status"))
-    p.add_argument("--archive", type=Path, default=BENCH.parents[1]/"result/E1201"/SPEC["archive_id"])
+    p.add_argument("command", choices=("plan","run","status"))
+    p.add_argument("--registry","--archive",dest="registry",type=Path,help="current E1205 registry (run)")
+    p.add_argument("--bases",type=Path,help="current ALL input basis directory (fixed only)")
     p.add_argument("--out", type=Path, default=BENCH.parents[1]/"result/E1205/replay")
     p.add_argument("--task", choices=matrix(include_development=True))
-    p.add_argument("--cdf-training", type=Path, help="CDF-only E1205 B00 attempt; required for selected-checkpoint LOO capability jobs")
+    p.add_argument("--defer-summary", action="store_true", help="Let the batch coordinator write shared reports")
+    p.add_argument("--cdf-training", type=Path, help="current fold/arm training attempt (required for every run)")
     for option in ("clip","rgb","metadata"):
         p.add_argument("--" + option, type=Path)
     args = p.parse_args()
-    run, args.out = args.archive.resolve(), args.out.resolve()
-    if run.name != SPEC["archive_id"] or args.out.is_relative_to(run) or args.out == run.parent:
-        p.error("Specify the registered E1201 batch and a separate E1205 output directory")
+    args.out = args.out.resolve()
+    if args.command == "run":
+        if not args.registry or not args.task or not args.cdf_training:
+            p.error("run requires --registry, --task and --cdf-training")
+        if (args.bases is not None) != args.task.startswith("fixed/"):
+            p.error("Supply --bases only for fixed/B00/epoch, where it is required")
+        run = args.registry.resolve()
+        if args.out.is_relative_to(run):
+            p.error("--out must be separate from --registry")
     if args.command == "plan":
         print("\n".join(matrix()))
-    elif args.command == "inventory":
-        print(inventory(run, args.out))
-    elif args.command == "recover":
-        print(recover(run, args.out))
     elif args.command == "status":
         print(summarize(args.out))
-    elif args.command == "preflight":
-        atomic_json(args.out/"preflight.json", preflight(run, args))
     else:
         if not args.task:
             p.error("run needs --task (see plan)")
         run_task(run, args.task, args)
-        print(summarize(args.out))
+        if not args.defer_summary:
+            print(summarize(args.out))
 
 
 if __name__ == "__main__":

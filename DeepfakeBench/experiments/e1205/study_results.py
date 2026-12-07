@@ -8,35 +8,34 @@ from e1201_protocol import read
 from methods import SELECTION_PROTOCOL, selected_cdf
 
 
-def generate_baseline_gallery(archive, attempt, fold):
+def generate_baseline_gallery(registry, attempt, fold):
     from visual_cases import generate
     record = read(attempt / "training.json")
-    if record["arm"] != "B00" or record["fold"] != fold:
+    if (record["arm"],record["fold"],record["seed"]) != ("B00",fold,1024):
         raise ValueError("Expected the evaluated B00 of this fold")
     checkpoint = selected_cdf(record)
     evaluation = attempt / "eval_cdf"
     if read(evaluation/"checkpoint.json") != checkpoint:
         raise ValueError("B00 predictions and selected checkpoint disagree")
     rgb = Path(read(attempt/"eval_config.json")["rgb_root_override"])
-    result = generate(archive, evaluation, fold, rgb, evaluation/"visual_cases")
+    result = generate(registry, evaluation, fold, rgb, evaluation/"visual_cases")
     print(f"Visual cases: {result['status']}  {evaluation/'visual_cases/index.html'}", flush=True)
 
 
-def write_index(out):
+def write_index(out, registry):
+    inputs = read(registry/"inputs.json")
+    if inputs.get("registry_version") != "E1205-native-v1":
+        raise ValueError("Expected the native E1205 input registry")
+    identity = inputs["input_identity"]
+
     def href(path):
         return escape(quote(path.relative_to(out).as_posix(),safe="/"),quote=True)
 
     cases, rows = [], []
-    historical = out/"historical_B00"
-    if (historical/"index.html").is_file() and (historical/"summary.json").is_file():
-        summary = read(historical/"summary.json")
-        if summary.get("selection_dataset") == "Celeb-DF-v2" and summary.get("status") in ("COMPLETE","INCOMPLETE"):
-            preview = historical / (summary.get("cover_image") or "")
-            thumb = f'<img alt="历史 B00 的原图预览" src="{href(preview)}">' if preview.is_file() else ""
-            cases.append(f'<article><a href="{href(historical/"index.html")}">{thumb}历史 B00 · 全四法 · seed 1024　查看漏检原图与对照</a></article>')
-    for train in sorted(out.glob("*/*/seed*/attempt_*/training.json")):
+    for train in sorted(out.glob("*/*/seed1024/attempt_*/training.json")):
         rec = read(train)
-        if rec.get("selection_protocol") != SELECTION_PROTOCOL:
+        if (rec.get("selection_protocol") != SELECTION_PROTOCOL or rec.get("seed") != 1024
+                or rec.get("e1205_input_identity") != identity):
             continue
         folder = train.parent
         if read(folder/"task.json")["status"] != "OK":
@@ -61,17 +60,25 @@ def write_index(out):
         gallery = evaluation/"visual_cases"
         if rec["arm"] == "B00" and (gallery/"summary.json").is_file() and (gallery/"index.html").is_file():
             summary = read(gallery/"summary.json")
+            if (summary.get("status") not in ("COMPLETE","INCOMPLETE") or summary.get("training_seed") != 1024
+                    or summary.get("e1205_input_identity") != identity
+                    or summary.get("checkpoint_sha256") != selected_cdf(rec)["checkpoint_sha256"]):
+                continue
             preview = gallery / summary.get("cover_image","") if summary.get("cover_image") else None
             thumb = f'<img alt="漏检假帧原图预览" src="{href(preview)}">' if preview and preview.is_file() else ""
             cases.append(f'<article><a href="{href(gallery/"index.html")}">{thumb}{rowname}　查看原图和对照</a>'
                          f'<p>RGB 读取 {summary["loaded_frames"]}/{summary["requested_frames"]}</p></article>')
     paired = out/"cdf_v2_summary"/"paired_results.csv"
-    link = f'<p><a href="{href(paired)}">下载同种子配对差值与置信区间</a></p>' if paired.is_file() else ""
+    suite = paired.parent/"suite_status.json"
+    link = ""
+    if suite.is_file() and read(suite).get("e1205_input_identity")==identity and paired.is_file():
+        link = f'<p><a href="{href(paired)}">下载同种子配对差值与置信区间</a></p>'
     more = []
-    for file,label in (("replay/epoch_replay.csv","同轮次回放"),("replay/capabilities.csv","跨方法读出"),
-                       ("dynamics/ALL/difficulty.csv","训练样本学习难度"),("dynamics/ALL/fit.json","LoRA 表征与方向")):
-        if (out.parent/file).is_file():
-            more.append(f'<a href="../{quote(file)}">{label}</a>')
+    fit = out.parent/"dynamics/ALL/fit.json"
+    if fit.is_file() and read(fit).get("e1205_input_identity")==identity:
+        for name,label in (("difficulty.csv","训练样本学习难度"),("fit.json","LoRA 表征与方向")):
+            if (fit.parent/name).is_file():
+                more.append(f'<a href="../dynamics/ALL/{name}">{label}</a>')
     if more:
         link += "<p>"+" · ".join(more)+"</p>"
     content = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'

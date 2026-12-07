@@ -156,52 +156,6 @@ def method_report(truth, posteriors, classes, binary_scores):
                                for c,p,r,f,n in zip(classes,precision,recall,f1,support)}}
 
 
-def archived_baseline(args):
-    """Audit the fold label maps and measure binary B00 on matched FF++ test videos."""
-    from collections import Counter
-    from e1201_eval import binary_auc, ff_scores
-    from e1201_protocol import fold_manifest, model_task, read
-    from g21.io import file_digest
-    from replay import csv_table, job, valid_reference
-    run, dest = args.archive.resolve(), args.out.resolve()
-    if dest.is_relative_to(run):
-        raise ValueError("Write the E1205 baseline profile outside the archive")
-    registered = read(run/"inputs.json")
-    audit = {}
-    for fold in FOLDS:
-        names = class_names(fold)
-        manifest = fold_manifest(run,fold)
-        path = run/"inputs"/fold/(TRAIN_DS+".json")
-        if (digest(manifest) != registered["fold_manifests"][fold] or
-            file_digest(path) != manifest["train_index_sha256"]):
-            raise ValueError(f"Fold input digest mismatch for {fold}")
-        counts = Counter(training_targets(read(path)[TRAIN_DS],names).values())
-        audit[fold] = {n:counts[i] for i,n in enumerate(names)}
-        if not all(audit[fold].values()):
-            raise ValueError(f"Missing class in {fold} training index")
-    base = job(run,model_task("eval","ALL","B00"))
-    provenance = read(job(run,model_task("train","ALL","B00"))/"training.json")
-    from methods import cdf_record
-    rec = cdf_record(provenance)
-    if read(base/"checkpoint.json")["sha256"] != rec["checkpoint_sha256"]:
-        raise ValueError("B00 selection and evaluation checkpoint differ")
-    _, videos = valid_reference(base,TRAIN_DS,read(base/"evaluation.json"))
-    _, scores = ff_scores(videos,fold_manifest(run,"ALL")["test"])
-    real = scores["FF-real"]
-    rows = []
-    for name in METHODS:
-        fake = scores[name]
-        rows.append(dict(arm="B00",seed=provenance["seed"],selection="cdf",epoch=rec["epoch"],method=name,
-                         real_n=len(real),fake_n=len(fake),video_auc=binary_auc(real,fake),
-                         false_negatives_at_half=int((fake<.5).sum()),false_positives_at_half=int((real>=.5).sum()),
-                         median_fake_score=float(np.median(fake)),checkpoint_sha256=rec["checkpoint_sha256"]))
-    dest.mkdir(parents=True,exist_ok=True)
-    csv_table(dest/"binary_by_method.csv",rows)
-    atomic_json(dest/"baseline_status.json",{"archive":str(run),"train_index_frame_counts":audit,
-                "selection":{"cdf":"verified"}})
-    print(f"{len(rows)} CDF-selected baseline method rows")
-
-
 class MethodPredictions:
     """Collect class posteriors during the same native export that computes binary AUC."""
     def __init__(self, folder, manifest, classes):

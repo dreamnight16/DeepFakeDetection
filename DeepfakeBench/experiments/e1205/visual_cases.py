@@ -27,30 +27,6 @@ NOTES = ("reviewer", "anchor_observation", "other_frame_observation", "pair_comp
 esc = html.escape
 
 
-def checkpoint(archive, evaluation, fold):
-    meta = atlas.read(evaluation/"checkpoint.json")
-    if "checkpoint_sha256" in meta:
-        training = atlas.read(evaluation.parent/"training.json")
-        if (training.get("fold"),training.get("arm"),training.get("primary"),training.get("selection_protocol"),
-            meta.get("selection_dataset")) != (fold,"B00","cdf","cdf_v2_native_frame_auc_v1","Celeb-DF-v2"):
-            raise ValueError("Require the registered CDF-v2 B00 training/evaluation metadata for this fold")
-        selection=training["selections"].get("cdf",{})
-        if set(training["selections"]) != {"cdf"} or selection.get("selection_dataset") != "Celeb-DF-v2":
-            raise ValueError("Expected a single CDF-v2 checkpoint in the training record")
-        sha = selection["checkpoint_sha256"]
-        if sha != meta["checkpoint_sha256"]:
-            raise ValueError("Exported checkpoint and CDF selection differ")
-    else:
-        if fold != "ALL":
-            raise ValueError("Historical leave-one-method-out exports used FF++ selection")
-        primary, sha = atlas.registered(archive, "B00")
-        if evaluation.resolve() != primary.resolve() or sha != meta["sha256"]:
-            raise ValueError("Historical visual cases require the registered ALL B00 CDF-v2 export")
-    if len(sha)!=64 or any(c not in "0123456789abcdef" for c in sha):
-        raise ValueError("Invalid checkpoint SHA-256")
-    return sha
-
-
 def row_export(path, keys, rows):
     tmp = path.with_suffix(path.suffix+".tmp")
     with tmp.open("w", encoding="utf-8-sig", newline="") as stream:
@@ -96,9 +72,9 @@ def choose(mask, paths, videos, scores, outcome, salt, limit):
     return chosen
 
 
-def frame_plan(folder, dataset, fold, archive, seed, per_group):
+def frame_plan(folder, dataset, fold, registry, seed, per_group):
     f, ids, indices, scores, y, _ = atlas.load_dataset(folder)
-    methods,pairs=atlas.ff_metadata(archive,fold) if dataset=="FaceForensics++" else ({},{})
+    methods,pairs=atlas.ff_metadata(registry,fold) if dataset=="FaceForensics++" else ({},{})
     keep=np.ones(len(ids),dtype=bool)
     if fold!="ALL":
         if dataset!="FaceForensics++" or fold not in set(methods.values()):
@@ -145,8 +121,8 @@ def frame_plan(folder, dataset, fold, archive, seed, per_group):
 
 def raw_image(rgb_root,path):
     try:
-        # A fresh run may record absolute paths under the current mount. Historical
-        # absolute paths instead use /mnt/data2/effort/data and are relocated by atlas.
+        # A fresh run may record absolute paths under the current mount. Indexed
+        # absolute paths may use /mnt/data2/effort/data and are relocated by atlas.
         if rgb_root is not None and Path(path).is_absolute():
             current=Path(path).resolve()
             if current.is_relative_to(rgb_root.resolve()):
@@ -273,19 +249,23 @@ def write_notes(out, rows):
     row_export(path,fields,prior.values())
 
 
-def generate(archive, eval_dir, fold, rgb_root, out, *, per_group=3, seed=1205):
+def generate(registry, eval_dir, fold, rgb_root, out, *, per_group=3, seed=1024):
     """Generate JPG/HTML cases from this fold's CDF-selected B00. summary.status describes actual coverage."""
-    archive,eval_dir,out=[Path(p).resolve() for p in (archive,eval_dir,out)]
+    registry,eval_dir,out=[Path(p).resolve() for p in (registry,eval_dir,out)]
     if fold not in ("ALL","FF-NT","FF-FS","FF-DF","FF-F2F") or per_group<1:
         raise ValueError("Invalid fold or per-group case count")
-    if out.is_relative_to(archive) or eval_dir==out or eval_dir.is_relative_to(out):
-        raise ValueError("Output must preserve historical archive and evaluation inputs")
+    if out.is_relative_to(registry) or eval_dir==out or eval_dir.is_relative_to(out):
+        raise ValueError("Output must preserve input registry and evaluation inputs")
     rgb_root=Path(rgb_root) if rgb_root is not None else None
-    sha=checkpoint(archive,eval_dir,fold)
+    source=atlas.current_eval(registry,eval_dir.parent,fold,"B00")
+    if eval_dir != Path(source["reference_dir"]).resolve():
+        raise ValueError("Select the eval_cdf folder of this fold's B00")
+    sha=source["checkpoint_sha256"]
     ev=atlas.read(eval_dir/"evaluation.json")
     datasets=DATASETS if fold=="ALL" else ("FaceForensics++",)
     out.mkdir(parents=True,exist_ok=True)
     summary={"status":"RUNNING","selection_dataset":"Celeb-DF-v2","checkpoint_sha256":sha,
+             "e1205_input_identity":source["e1205_input_identity"],"training_seed":source["seed"],
              "fold":fold,"sampling_seed":seed,"per_group":per_group,"evaluation":str(eval_dir),"datasets":{},
              "case_count":0,"cases_with_anchor":0,"cover_image":None}
     json_export(out/"summary.json",summary)
@@ -300,7 +280,7 @@ def generate(archive, eval_dir, fold, rgb_root, out, *, per_group=3, seed=1205):
             summary["datasets"][dataset]={"status":"missing_predictions"}
             content.append("<p>缺少成功评估记录或逐帧预测。</p>")
             continue
-        cases=frame_plan(eval_dir/dataset,dataset,fold,archive,seed,per_group)
+        cases=frame_plan(eval_dir/dataset,dataset,fold,registry,seed,per_group)
         cache={}
         visible=0
         for rows in cases:
@@ -346,18 +326,16 @@ def generate(archive, eval_dir, fold, rgb_root, out, *, per_group=3, seed=1205):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive",type=Path,required=True)
-    parser.add_argument("--eval-dir",type=Path,help="new eval_cdf or registered historical ALL CDF evaluation")
+    parser.add_argument("--registry",type=Path,required=True)
+    parser.add_argument("--eval-dir",type=Path,required=True,help="the current B00 eval_cdf for this fold")
     parser.add_argument("--fold",default="ALL",choices=("ALL","FF-DF","FF-F2F","FF-FS","FF-NT"))
     parser.add_argument("--rgb-root",type=Path,required=True)
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--per-group",type=int,default=3)
-    parser.add_argument("--seed",type=int,default=1205)
+    parser.add_argument("--sampling-seed",type=int,default=1024)
     args=parser.parse_args()
-    if not args.eval_dir and args.fold!="ALL":
-        parser.error("Pass a new CDF-selected eval-dir for held-out folds")
-    ev=args.eval_dir or atlas.registered(args.archive,"B00")[0]
-    report=generate(args.archive,ev,args.fold,args.rgb_root,args.out,per_group=args.per_group,seed=args.seed)
+    report=generate(args.registry,args.eval_dir,args.fold,args.rgb_root,args.out,
+                    per_group=args.per_group,seed=args.sampling_seed)
     print(json.dumps(report,indent=2))
     return 0 if report["status"]=="COMPLETE" else 2
 

@@ -13,8 +13,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "experiments"), str(ROOT / "training")]
-from e1201_protocol import (FOLDS, FULL, METHODS, TEST_DS, TRAIN_DS, active, canonical,
-                            model_task, read, scope_dir)
+from e1201_protocol import FOLDS, FULL, SEED, TEST_DS, TRAIN_DS, active, canonical, read
 from g21.io import atomic_json, digest, file_digest
 from replay import CDF_PROTOCOL, cdf_source
 
@@ -46,7 +45,7 @@ def rows_for(manifest):
                 if (len({Path(p).name for p in paths}) != 1 or
                     Path(paths[0]).parent.name != ids[0] or
                     any(Path(p).parent.name != sequence for p in paths[1:])):
-                    raise ValueError("Time or source mismatch in E1201 training pair")
+                    raise ValueError("Time or source mismatch in registered training pair")
                 for p, r in zip(paths, frame):
                     rows.append(dict(path=p, real=paths[0], group=pair["group"], method=r["label_name"],
                                      split=split, label=int(r["label_name"] != "FF-real")))
@@ -78,11 +77,11 @@ def inputs(args):
                        ("clip_pretrained_path", args.clip)):
         if value:
             config[key] = str(value.resolve())
-    paths = {k: train / (k + ".pth") for k in SNAPSHOTS}
+    paths = {} if args.action == "score" else {k: train / (k + ".pth") for k in SNAPSHOTS}
     paths["cdf_best"] = Path(record["checkpoint"])
     out = args.out / fold
     if out.resolve().is_relative_to(run.resolve()):
-        raise ValueError("Use an E1205 output outside the historical run")
+        raise ValueError("Place E1205 outputs outside the registry")
     states = {}
     for tag, path in paths.items():
         ok = path.is_file() and zipfile.is_zipfile(path)
@@ -108,7 +107,7 @@ def inputs(args):
     audit = {"fold": fold, "methods": list(active(fold)), "rows": len(rows),
              "groups": {s: len({r["group"] for r in rows if r["split"] == s}) for s in ("fit", "holdout")},
              "source_rgb_present": present, "checkpoints": states, "issues": issues,
-             "manifest": file_digest(manifest_path), "cdf_best_epoch": record["epoch"], "seed": record["seed"],
+             "e1205_input_identity":record["e1205_input_identity"], "manifest": file_digest(manifest_path), "cdf_best_epoch": record["epoch"], "seed": record["seed"],
              "selection_protocol":CDF_PROTOCOL, "cdf_record":record}
     atomic_json(out / "audit.json", audit)
     if args.action != "audit":
@@ -136,7 +135,7 @@ def select(rows, loss, fraction=.25):
             n = int(fraction * len(ordered))
             if n < 1 or len({len(v) for v in groups.values()}) != 1:
                 raise ValueError("Insufficient or imbalanced source groups")
-            controls = sorted(ordered, key=lambda g: digest(["E1205", split, method, g]))[:n]
+            controls = sorted(ordered, key=lambda g: digest([SEED, split, method, g]))[:n]
             for mask, keys in ((selected, ordered[:n]), (hard, ordered[-n:]), (random_controls, controls)):
                 mask[[i for g in keys for i in groups[g]]] = True
     return selected, hard, random_controls
@@ -199,7 +198,7 @@ def write_npz(path, **arrays):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as stream:
-        np.savez(stream, **arrays)
+        np.savez_compressed(stream, **arrays)
     tmp.replace(path)
 
 
@@ -354,7 +353,7 @@ def fit_source(args, rows, cache, audit):
                 r[key] = float(v)
     write_csv(out / "difficulty.csv", table)
     fit = np.array([r["split"] == "fit" for r in rows])
-    bases, invalid = axes(rows, selected["on_z"], selected["off_z"], common, 1205)
+    bases, invalid = axes(rows, selected["on_z"], selected["off_z"], common, SEED)
     rms = {arm: float(np.sqrt(np.mean(np.sum((delta[fit] @ u)**2, axis=1)))) for arm, u in bases.items()}
     # A single source-only target in representation units, no amplification.
     positive = {k: v for k, v in rms.items() if v > 1e-8}
@@ -369,25 +368,28 @@ def fit_source(args, rows, cache, audit):
     if len(points) != 48:
         raise ValueError("Incomplete projection cache")
     folders, errors, files, overlaps = out / "input_bases", {}, {}, {}
-    history = read(args.run / "queue.json")["asset:" + args.fold]
-    hist = scope_dir(args.run, args.fold) / "assets" / "paired" / Path(history["folder"]).name
-    old = read(hist / "complete.json") if (hist/"complete.json").exists() else {}
-    if old and old["manifest"] != audit["manifest"]:
-        raise ValueError("Historical directions belong to another training manifest")
+    source_bases = args.bases
+    source_meta = read(source_bases / "complete.json")
+    if (source_meta["manifest"] != audit["manifest"] or
+            source_meta.get("e1205_input_identity") != audit["e1205_input_identity"]):
+        raise ValueError("Reference directions belong to another registry or fold")
     for i, point in enumerate(points):
-        fitted, unavailable = axes(rows, selected["on_" + point], selected["off_" + point], common, 1205 + i)
+        fitted, unavailable = axes(rows, selected["on_" + point], selected["off_" + point], common, SEED + i)
         for arm, why in unavailable.items():
             errors.setdefault(arm, []).append(point)
         for arm, u in fitted.items():
             save_asset(folders / arm, point, torch.from_numpy(u.copy()), files)
-        # Equivalent Q/K/V input coordinates. Historical bases can be missing in partial archives.
+        # Compare directions in the same Q/K/V or O projection input coordinates.
         overlaps[point] = {}
         for name in ("H8", "L8", "F-within", "F-between", "M8"):
-            p = hist / name / (point + ".pt")
-            if p.is_file() and file_digest(p) == old.get("sha256", {}).get(name + "/" + point):
+            p = source_bases / name / (point + ".pt")
+            expected_sha = source_meta["sha256"].get(name + "/" + point)
+            if expected_sha is not None:
+                if file_digest(p) != expected_sha:
+                    raise ValueError(f"Basis checksum mismatch: {p}")
                 v = torch.load(p, weights_only=True, map_location="cpu").numpy()
                 overlaps[point][name] = {arm: float(np.square(u.T @ v).sum()/RANK) for arm,u in fitted.items()}
-    atomic_json(folders / "complete.json", {"manifest": audit["manifest"], "fold": args.fold, "sha256": files,
+    atomic_json(folders / "complete.json", {"e1205_input_identity":audit["e1205_input_identity"], "manifest": audit["manifest"], "fold": args.fold, "sha256": files,
                 "unavailable_arms": errors, "rank": RANK, "cache": cache.name, "seed": audit["seed"],
                 "selection_protocol":CDF_PROTOCOL,"checkpoint_sha256":audit["checkpoints"]["cdf_best"]["sha256"]})
     real_index = pair_indices(rows)
@@ -402,7 +404,7 @@ def fit_source(args, rows, cache, audit):
         _, s, v = np.linalg.svd(values.astype("d"),full_matrices=False)
         if len(s) >= RANK and s[RANK-1] > max(1e-8, s[0]*1e-6):
             cls_overlap[name] = {a:float(np.square(u.T@v[:RANK].T).sum()/RANK) for a,u in bases.items()}
-    atomic_json(out / "fit.json", {"cache": cache.name, "cls_reference_overlap":cls_overlap, "fold": args.fold, "manifest": audit["manifest"],
+    atomic_json(out / "fit.json", {"e1205_input_identity":audit["e1205_input_identity"],"cache": cache.name, "cls_reference_overlap":cls_overlap, "fold": args.fold, "manifest": audit["manifest"],
                 "selection_protocol":CDF_PROTOCOL,"seed":audit["seed"],
                 "checkpoint_sha256": audit["checkpoints"]["cdf_best"]["sha256"], "scale": scale, "rms": rms,
                 "cls_sha256": file_digest(cls), "input_bases_sha256": file_digest(folders / "complete.json"),
@@ -414,8 +416,9 @@ def fit_source(args, rows, cache, audit):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("audit", "source", "score"))
-    p.add_argument("--cdf-training",type=Path,help="CDF-only E1205 B00 attempt; required for LOO")
-    p.add_argument("--run", type=Path, help="historical E1201 run directory")
+    p.add_argument("--cdf-training",type=Path,required=True,help="completed current B00 attempt for this fold")
+    p.add_argument("--bases",type=Path,help="current fold basis directory (source only)")
+    p.add_argument("--registry","--run",dest="run",type=Path,required=True,help="current E1205 input registry")
     p.add_argument("--out", type=Path, required=True, help="E1205 dynamics output")
     p.add_argument("--fold", choices=FOLDS, default=FULL)
     p.add_argument("--rgb", type=Path)
@@ -424,10 +427,10 @@ def main():
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--dataset", choices=TEST_DS, default=TRAIN_DS)
     args = p.parse_args()
-    if not args.run or args.batch_size < 1:
-        p.error("--run and a positive batch size are required")
+    if args.batch_size < 1 or (args.action == "source") != (args.bases is not None):
+        p.error("Use a positive batch size and provide --bases only for source, where it is required")
     if args.out.resolve().is_relative_to(args.run.resolve()):
-        p.error("--out must be outside the historical run")
+        p.error("--out must be outside the registry")
     try:
         rows, config, paths, audit = inputs(args)
     except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError) as exc:

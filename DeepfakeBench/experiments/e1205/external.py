@@ -3,10 +3,27 @@ import argparse
 from pathlib import Path
 from datetime import datetime
 
-from replay import SPEC, configs, job, local
-from methods import SELECTION_PROTOCOL, cdf_record, selected_cdf
-from e1201_protocol import DF40, FOLDS, SEED, TEST_DS, model_task, read, validate_rows
+from replay import configs, cdf_reference_meta, cdf_source
+from methods import SELECTION_PROTOCOL, selected_cdf
+from e1201_protocol import DF40, FOLDS, SEED, TEST_DS, read, validate_rows
 from g21.io import file_digest, atomic_json
+
+
+def latest_attempt(root, fold, arm="B00"):
+    """Locate this run's completed seed-1024 attempt for a fold and arm."""
+    seed_root = Path(root) / fold / arm / f"seed{SEED}"
+    for task in sorted(seed_root.glob("attempt_*/training.json"), reverse=True):
+        try:
+            if read(task.parent / "task.json")["status"] != "OK":
+                continue
+            record = read(task)
+            if (record.get("fold"), record.get("arm"), record.get("seed")) != (fold, arm, SEED):
+                continue
+            selected_cdf(record)
+            return task.parent
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    raise ValueError(f"No completed seed-{SEED} {fold}/{arm} attempt under {seed_root}")
 
 
 def selop_provenance(source, fold, original):
@@ -20,7 +37,7 @@ def selop_provenance(source, fold, original):
     return item
 
 
-def import_cdf_selop(run, dest, exports, fold):
+def import_cdf_selop(run, dest, exports, fold, attempts):
     from e1119_eval import video_rows
     from e1201_eval import load_rows
     from run_e1001 import readout_metrics, save_npz
@@ -28,8 +45,11 @@ def import_cdf_selop(run, dest, exports, fold):
     source = exports / fold
     provenance = selop_provenance(source, fold, read(run / "inputs.json"))
     # All folds use the registered test row order. Only row hashes enter from the reference.
-    ref = job(run, model_task("eval", "ALL", "B00"))
-    expected = read(ref / "evaluation.json")["identities"]
+    record = cdf_source(run, "ALL", latest_attempt(attempts, "ALL", "B00"), "B00")
+    reference = cdf_reference_meta(record)
+    if reference is None:
+        raise ValueError("Complete the current B00 CDF evaluation before importing SeLop rows")
+    expected = reference["identities"]
     metrics, identities = {}, {}
     for name in TEST_DS:
         frames = load_rows(source / name / "frames.npz")
@@ -51,15 +71,17 @@ def import_cdf_selop(run, dest, exports, fold):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("action",choices=("register","df40","selop"))
-    for key in ("archive","out"):
-        cli.add_argument("--"+key,type=Path,required=True)
-    for key in ("manifest","training","exports","rgb","clip","metadata"):
+    cli.add_argument("--registry","--archive",dest="run",type=Path,required=True)
+    cli.add_argument("--out",type=Path,required=True)
+    for key in ("manifest","training","exports","attempts","rgb","clip","metadata"):
         cli.add_argument("--"+key,type=Path)
     cli.add_argument("--fold",choices=FOLDS,default="ALL")
     a = cli.parse_args()
-    run, out = a.archive.resolve(), a.out.resolve()
-    if run.name != SPEC["archive_id"] or out.is_relative_to(run):
-        cli.error("Specify the registered archive and an independent output directory")
+    run, out = a.run.resolve(), a.out.resolve()
+    registered = read(run / "inputs.json")
+    if registered.get("registry_version") != "E1205-native-v1" or out.is_relative_to(run):
+        cli.error("Specify the registered E1205 inputs and an independent output directory")
+    attempts = (a.attempts or out.parent / "methods").resolve()
     from e1201_external import df40_records
     cfg = configs(run, a)[1]
     if a.action == "register":
@@ -81,7 +103,7 @@ def main():
     dest = out/a.action/datetime.now().strftime("attempt_%Y%m%d_%H%M%S_%f")
     dest.mkdir(parents=True)
     if a.action == "selop":
-        import_cdf_selop(run, dest, a.exports, a.fold)
+        import_cdf_selop(run, dest, a.exports, a.fold, attempts)
         return
     from e1201_eval import evaluate
     record = read(out/"registered.json")
@@ -104,12 +126,13 @@ def main():
         restore_anchors(model,state)
     else:
         from run_e1201 import load_verified
-        saved = cdf_record(read(job(run, model_task("train","ALL","B00"))/"training.json"))
-        if (saved["fold"], saved["arm"], saved["seed"]) != ("ALL", "B00", SEED):
-            raise ValueError("Historical DF40 baseline is not the registered B00")
+        training = read(latest_attempt(attempts, "ALL", "B00")/"training.json")
+        if (training["fold"], training["arm"], training["seed"]) != ("ALL", "B00", SEED):
+            raise ValueError("Current DF40 baseline is not the registered B00")
+        saved = selected_cdf(training)
         sel = {k: saved[k] for k in ("epoch", "iteration", "step", "selection_dataset",
                                       "frame_auc", "checkpoint_sha256")}
-        sel["checkpoint"] = str(local(run, saved["checkpoint"]))
+        sel["checkpoint"] = str(Path(saved["checkpoint"]).resolve())
         model = load_verified(cfg,sel)
     atomic_json(dest/"checkpoint.json",sel)
     atomic_json(dest/"inputs.json",{**record, "selection_protocol": SELECTION_PROTOCOL})
