@@ -41,7 +41,7 @@ def eval_complete(folder, record, selection):
             return False
     except (OSError,ValueError):
         return False
-    datasets = (TRAIN_DS,) if held else TEST_DS
+    datasets = (TRAIN_DS,) if held and record["arm"] != "B00" else TEST_DS
     files = [folder / "evaluation.json", folder / "matched_ffpp.json",
              *(folder / d / f"{level}.npz" for d in datasets for level in ("videos","frames"))]
     if record["arm"] == "GeneratorCE":
@@ -224,7 +224,7 @@ def summarize(args):
     from g21.io import atomic_text
     if not rows:
         atomic_text(summary/"paired_results.csv", "seed,fold,arm,reference,selection,dataset,auc,reference_auc,delta_pp,low_pp,high_pp\n")
-    atomic_json(summary/"suite_status.json", {"selection_protocol": SELECTION_PROTOCOL,
+    atomic_json(summary/"suite_status.json", {"selection_protocol": SELECTION_PROTOCOL, "e1205_input_identity": identity,
                 "attempts": status, "paired_rows": len(rows)})
     from study_results import write_index
     write_index(args.out.resolve(),args.registry.resolve())

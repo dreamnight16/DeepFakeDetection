@@ -26,7 +26,7 @@ B00 完成评估后，实验自动将预测路径连回此次运行的 RGB 根�
 
 同时对帧和视频划分真阳、漏检、真阴、误检；p≥0.5 判假，p≤0.1 或 ≥0.9 描述极端分数，0.4–0.6 描述边界。报告 logit margin（视频另报 p−0.5）、类内分位数、库内真实分数排名 R(s)=[#(r<s)+0.5#(r=s)]/n_real。假样本 R 的均值即该库 AUC。检查同片最低、最高、标准差和逐帧分数。视频均分低于 0.5 时区分全部帧低于阈值与仍有帧跨阈值两类。
 
-每组提供固定散列抽样、中位例和极端例，并提供正确样本和干预导致的新错。原始路径与评分档案相连；仅在注册原片、同数字帧号可匹配时给出配对和差异图。逐像素差受裁剪、对齐和亮度影响。挂载 RGB 后计算亮度、对比度、平均梯度等代理量，分别在同库同类内比较。没有姿态、遮挡、编码参数或编辑面积的人工真值时保留缺失。人工查看应记录可见部位、反例、成对图的对齐质量，比较同来源不同方法和不同来源相同标注，不凭一组图给潜在方向命名。历史 H8/L8 即时关闭与独立重训的分数分列。P0 成功条件是建立可追溯的错误分型和抽样框；仅在同一现象跨多个库/方法重复出现时，才为该属性追加标注或受控编辑。
+每组提供固定散列抽样、中位例和极端例，并提供正确样本和干预导致的新错。原始路径与评分档案相连；仅在注册原片、同数字帧号可匹配时给出配对和差异图。逐像素差受裁剪、对齐和亮度影响。挂载 RGB 后计算亮度、对比度、平均梯度等代理量，分别在同库同类内比较。没有姿态、遮挡、编码参数或编辑面积的人工真值时保留缺失。人工查看应记录可见部位、反例、成对图的对齐质量，比较同来源不同方法和不同来源相同标注，不凭一组图给潜在方向命名。本轮 H8/L8 即时关闭与独立重训的分数分列。P0 成功条件是建立可追溯的错误分型和抽样框；仅在同一现象跨多个库/方法重复出现时，才为该属性追加标注或受控编辑。
 
 ### B　早易样本与候选方向
 
@@ -44,7 +44,7 @@ B00 完成评估后，实验自动将预测路径连回此次运行的 RGB 根�
 
 ### D　训练路径与选点
 
-B00/H8/L8 先比较全四法同终轮 0/5/10 的 FF++ 验证轨迹，再在原权重可用时对相同八库输入重放。9 个原始回放任务；可独立对三个 B00 时点做 H8/L8 完全关闭与源内 RMS 匹配。保存 H8−B00、H8−L8 逐库差。固定轮次的 checkpoint 用于观察轨迹，CDF-v2 最优权重另外记录实际 step。
+使用本轮全四法 B00/H8/L8 训练保存的 epoch 0/5/10 末权重，按相同的八库输入重放。9 个原始回放任务；可独立对三个 B00 时点做 H8/L8 完全关闭与源内 RMS 匹配。保存 H8−B00、H8−L8 逐库差。固定轮次的 checkpoint 用于观察轨迹，CDF-v2 最优权重另外记录实际 step。
 
 时机实验锁定首轮暖启动。设 D=sBA，U 为 H8 输入基，切换后有效更新为 D_eff=D(I−UUᵀ)+D_warm UUᵀ。切换瞬间函数连续，之后 U 上保留切换时的映射。冻结预训练 W，原 Adam 继续更新。对照 B00 全程开放、H8 从头硬约束。全程硬约束在步后令 A←A(I−UUᵀ)。锚定项可能使有效适配矩阵秩高于单一 rank-4，额外开销须报告。比较同一训练步的响应如何变化。若 H8-future 只优于全程 H8，支持时机解释；超过 B00 再评价性能价值。
 
@@ -66,7 +66,7 @@ Easy/Random-easy 在不改变训练样本的条件下，用首轮增强 CE 在�
 
 **读数。** FF++ test 逐帧、逐视频输出行是真实方法、列是预测类别的混淆矩阵，报告已知类宏 F1、各类 precision/recall，以及限定为假后的方法识别率。另一张统计将每种假视频按聚合真假分数划为漏检或检出，并记录检出后易被归为哪种方法。最高单类是“真实”和合计假类概率超过 0.5 可以同时成立，这两种决策在报告里分别计算。留出法只进入矩阵的真实行，能检验未知方法的检出率和它被分到哪些已见方法；它不计入已知类别识别准确率。外库导出各已见类的响应分布，未提供生成器真值的外库只计算真假指标。
 
-**判断。** 单独执行五分类时可运行 `generator` 块，种子 1024，全四法 B00 与 GeneratorCE 共两次训练，已完成的同签名 B00 可复用。按历史机器预算，两臂训练合计约 1.6 GPU 小时，两臂各评一次八库另约 1.25 GPU 小时。逐库看配对差与六库宏平均，逐方法看同一批 140 真/140 假的检测 AUC。若归因能力强而未知检测持平或变差，说明该辅助区分在此协议下能识别方法但未带来检测净收益；若预设比较在独立种子也同向，再检验可迁移性。四折 `generator-transfer` 单独运行，每折 B00 与真实＋三种方法共八次训练，训练和模型选择都排除目标算法。全四法 FF++ 测试只能回答已见方法的表现。
+**判断。** 单独执行五分类时可运行 `generator` 块，种子 1024，全四法 B00 与 GeneratorCE 共两次训练，已完成的同签名 B00 可复用。按历史机器预算，两臂训练合计约 1.6 GPU 小时，两臂各评一次八库另约 1.25 GPU 小时。逐库看配对差与六库宏平均，逐方法看同一批 140 真/140 假的检测 AUC。若归因能力强而未知检测持平或变差，说明该辅助区分在此协议下能识别方法但未带来检测净收益；本轮仅报告种子 1024 的结果。四折 `generator-transfer` 在全量队列中运行，每折 B00 与真实＋三种方法共八次训练，训练和模型选择都排除目标算法。全四法 FF++ 测试只能回答已见方法的表现。
 
 ```bash
 python experiments/e1205/suite.py plan --block generator
@@ -77,18 +77,18 @@ python experiments/e1205/suite.py run --block generator --seed 1024 --registry "
 
 ## 服务器全量运行
 
-在训练机既有 DeepfakeBench 环境中，先进入与归档对应的 checkout，再同步 main。
+在训练机上激活原有的 effort 环境，进入 DeepfakeBench 并同步 main。首次运行只需本机的原生数据集索引、对应 RGB 和 CLIP 预训练目录。
 
 ```bash
 cd /mnt/data2/effort/effort_main/Effort-AIGI-Detection-main/DeepfakeBench
 git pull --ff-only origin main
-CUDA_VISIBLE_DEVICES=0,1 nohup python -u experiments/e1205/run_full.py >> e1205_full.log 2>&1 < /dev/null &
+CUDA_VISIBLE_DEVICES=0,1 nohup python -u experiments/e1205/run_full.py >> e1205_seed1024.log 2>&1 < /dev/null &
 echo $!
 ```
 
-`run_full.py` 在 `experiment_results/E1205/seed1024/registry` 自建本次注册批次；默认 RGB 为 `/mnt/data2/effort/data`、索引为 `preprocessing/dataset_json`、CLIP 为 `training/models--openai--clip-vit-large-patch14`。搬迁数据后显式传入 `--out`、`--rgb`、`--metadata` 和 `--clip`。使用训练环境中的 Python。查看日志用 `tail -f e1205_full.log`。
+`run_full.py` 在 `experiment_results/E1205/seed1024/registry` 自建本次注册批次；默认 RGB 为 `/mnt/data2/effort/data`、索引为 `preprocessing/dataset_json`、CLIP 为 `training/models--openai--clip-vit-large-patch14`。搬迁数据后显式传入 `--out`、`--rgb`、`--metadata` 和 `--clip`。使用训练环境中的 Python。查看日志用 `tail -f e1205_seed1024.log`。
 
-**打开结果**。下载或保留 E1205 输出的相对目录结构，打开 `methods/index.html`。首页首先展示 CDF-v2 所选 B00 的漏检原图，随后列出训练臂的测试结果、五分类方法混淆矩阵和配对差值。每一张主帧、对照帧和局部均提供保留解码 RGB 的 PNG。配对来自注册清单，同片对照来自本次评估帧；JPEG 拼图供快速浏览。直接测得的明暗、局部纹理和区域差异与人工观察分别记录。缺图及未匹配对照按实际覆盖标明。
+**打开结果**。下载或保留 E1205 输出的相对目录结构，打开 `experiment_results/E1205/seed1024/methods/index.html`。首页首先展示 CDF-v2 所选 B00 的漏检原图，随后列出训练臂的测试结果、五分类方法混淆矩阵和配对差值。每一张主帧、对照帧和局部均提供保留解码 RGB 的 PNG。配对来自注册清单，同片对照来自本次评估帧；JPEG 拼图供快速浏览。直接测得的明暗、局部纹理和区域差异与人工观察分别记录。缺图及未匹配对照按实际覆盖标明。
 
 **双卡调度**。用一个入口管理两张卡，每张卡同时执行一个正式作业。训练、评估及离线前向的子进程仅看见分配给自己的 GPU。相同种子和折的 B00 与候选固定在同一张卡，续跑时核对已完成基线使用的 GPU 型号；其他就绪的分析任务可由空闲卡领取。批大小仍为每次更新 32 帧（10 真、22 假）。指定 `CUDA_VISIBLE_DEVICES=0` 也可单卡运行。
 
@@ -100,10 +100,10 @@ echo $!
 
 历史机器单次 B00 训练约 0.81 GPU 小时。30 次按此折算约 24.3 GPU 小时，仅含训练环节。八库测试、逐帧导出、17 个回放/读出任务、源码所列特征缓存和区间估计另计。沿用全量模型快照保存方式，请为多轮权重和特征预留存储空间。
 
-**运行顺序**。协调进程一次性核对输入并导出历史基线错误帧，两张卡随后按依赖关系并行取任务。同折同种子 B00 完成后，候选进入队列；低损失约束另外等待该折的输入基。固定更新干预等待相同轮次的 B00 原始回放，留一折的表征分析等待相应 seed 1024 的 CDF 入选权重。九个同轮回放、三个固定更新干预和五个跨方法读出与训练共用这两张卡。所有作业结束后，由协调进程统一写出成对统计。整个默认队列直接运行正式预算，CDF-v2 只承担原生 checkpoint 选择；FF++ val 支持集适配、开发集探针、冒烟前向和合成样例均不在队列中。
+**运行顺序**。首次启动时，协调进程从当前 YAML、原始索引、实际 RGB 和 CLIP 权重生成本轮输入指纹与分折清单。扫描完整 RGB 时可能需要一段时间。两张卡随后按依赖关系并行训练种子 1024 的 B00、构建冻结 CLIP 方向基。每个 B00 评估完成后，从同一批次预测和 RGB 自动生成错误原图页。同折同种子 B00 完成后，候选进入队列；低损失约束另外等待该折的输入基。固定更新干预等待相同轮次的 B00 原始回放，留一折的表征分析等待相应 seed 1024 的 CDF 入选权重。九个同轮回放、三个固定更新干预和五个跨方法读出与训练共用这两张卡。所有作业结束后，由协调进程统一写出成对统计。整个默认队列直接运行正式预算，CDF-v2 只承担原生 checkpoint 选择；FF++ val 支持集适配、开发集探针、冒烟前向和合成样例均不在队列中。
 
 `full_matrix.json` 记录任务清单和各训练作业的 GPU 分配；`full_status.json` 的 `active` 显示每张卡正在执行的任务。中断后用相同命令和输出目录重启，已完成且身份匹配的训练、有效特征分片和回放任务会复用。训练中途失败的单个 attempt 将重新从同种子起训。方法的逐库、四折、六库配对结果在 `methods/cdf_v2_summary/`，统计区间使用 2,000 次配对重抽，六库按库内真假分层，FF++ 按来源组重抽。同一折、同一种子内的训练与评估共用注册划分。DF40、SeLop 依赖另行提供的数据清单与作者导出，入口见下节。
 
 ### 外部确认数据
 
-`python experiments/e1205/external.py register --registry "$RUN" --out "$OUT/external" --manifest "$DF40_JSON"` 复用 E1201 定义检查 SimSwap、BlendFace 各自的 FF/CDF 两种素材、帧路径、真假标签、来源组和去重声明，并锁定清单与图像内容指纹。去重标为 unverified 的切片只能作探索读数。用 `python experiments/e1205/external.py df40 --registry "$RUN" --out "$OUT/external"` 评估全四法 CDF-v2 选点 B00；加 `--training <E1205全四法训练attempt>` 评估预先锁定的候选。必要时传入与 preflight 相同的 `--metadata`、`--rgb`、`--clip`。SeLop 已有同协议分数后，运行 `python experiments/e1205/external.py selop --registry "$RUN" --out "$OUT/external" --fold ALL --exports "$SELOP_EXPORTS"`；它核对历史 CDF 选点、样本顺序和模型来源，仅进入历史协议对照。
+`python experiments/e1205/external.py register --registry "$RUN" --out "$OUT/external" --manifest "$DF40_JSON"` 复用 E1201 定义检查 SimSwap、BlendFace 各自的 FF/CDF 两种素材、帧路径、真假标签、来源组和去重声明，并锁定清单与图像内容指纹。去重标为 unverified 的切片只能作探索读数。用 `python experiments/e1205/external.py df40 --registry "$RUN" --out "$OUT/external"` 评估全四法 CDF-v2 选点 B00；加 `--training <E1205全四法训练attempt>` 评估预先锁定的候选。必要时传入与本次注册相同的 `--metadata`、`--rgb`、`--clip`。SeLop 已有同协议分数后，运行 `python experiments/e1205/external.py selop --registry "$RUN" --out "$OUT/external" --fold ALL --exports "$SELOP_EXPORTS"`；它核对 CDF-v2 选点、样本顺序和同一批次的模型来源。
