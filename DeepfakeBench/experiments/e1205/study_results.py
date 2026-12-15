@@ -79,6 +79,12 @@ def write_index(out, registry):
         for name,label in (("difficulty.csv","训练样本学习难度"),("fit.json","LoRA 表征与方向")):
             if (fit.parent/name).is_file():
                 more.append(f'<a href="../dynamics/ALL/{name}">{label}</a>')
+    for fold in ("ALL","FF-NT","FF-FS","FF-F2F","FF-DF"):
+        folder = out.parent/"early"/fold
+        if (folder/"summary.json").is_file() and (folder/"index.html").is_file():
+            early = read(folder/"summary.json")
+            if early.get("e1205_input_identity")==identity:
+                more.append(f'<a href="../early/{fold}/index.html">{fold} 首轮学习轨迹与原图</a>')
     if more:
         link += "<p>"+" · ".join(more)+"</p>"
     content = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'

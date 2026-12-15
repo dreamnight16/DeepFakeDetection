@@ -109,7 +109,8 @@ def inputs(args):
              "source_rgb_present": present, "checkpoints": states, "issues": issues,
              "e1205_input_identity":record["e1205_input_identity"], "manifest": file_digest(manifest_path), "cdf_best_epoch": record["epoch"], "seed": record["seed"],
              "selection_protocol":CDF_PROTOCOL, "cdf_record":record}
-    atomic_json(out / "audit.json", audit)
+    if args.action != "score":
+        atomic_json(out / "audit.json", audit)
     if args.action != "audit":
         needed = issues if args.action == "source" else [issue for issue in issues if not issue.startswith(("epoch_", "source RGB"))]
         if needed:
@@ -194,7 +195,7 @@ def partition_geometry(rows, delta, masks, head):
     return report
 
 
-def write_npz(path, **arrays):
+def write_npz(path, /, **arrays):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as stream:

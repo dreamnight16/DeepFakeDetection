@@ -173,6 +173,11 @@ def execute(args):
             options.extend(["--dataset",dataset])
         launch("dynamics.py",action,options,env,raw_paths=True)
 
+    def early_job(fold,env):
+        cmd = [sys.executable,"-u",str(replay.HERE/"early.py"),"--registry",str(registry),
+               "--cdf-training",attempt(fold,"B00"),"--fold",fold,"--out",str(out/"early")]
+        subprocess.run(cmd,cwd=replay.BENCH,env=env,check=True)
+
     def replay_job(task,fold,arm,env):
         options = ["--out",str(out/"replay"),"--task",task,"--defer-summary","--cdf-training",attempt(fold,arm)]
         if task.startswith("fixed/"):
@@ -195,6 +200,8 @@ def execute(args):
         jobs["source/"+fold] = Job(partial(dynamics_job,"source",fold,None),needs)
         for ds in TEST_DS if fold==FULL else (TRAIN_DS,):
             jobs[f"score/{fold}/{ds}"] = Job(partial(dynamics_job,"score",fold,ds),("source/"+fold,))
+    for fold in folds:
+        jobs["early/"+fold] = Job(partial(early_job,fold),(train_key(fold,"B00"),),routes[SEED,fold])
     for task in replay.matrix():
         fields = task.split("/")
         if fields[0] == "representation":
@@ -215,6 +222,7 @@ def execute(args):
             attempts[key] = result
             if train_specs[key][1] == "B00":
                 galleries.append(result/"eval_cdf/visual_cases/summary.json")
+        if key in train_specs or key.startswith("early/"):
             write_index(methods,registry)
 
     from graphlib import TopologicalSorter
@@ -224,6 +232,7 @@ def execute(args):
     TopologicalSorter({k:j.needs for k,j in jobs.items()}).prepare()
     atomic_json(out/"full_matrix.json",{"seed":SEED,"selection_dataset":"Celeb-DF-v2","metric":"frame_auc",
                 "input_identity":inputs["input_identity"],"steps_per_training":6325,"training_jobs":training,
+                "early_steps":replay.SPEC["early_steps"],"early_folds":folds,
                 "replay":replay.matrix(),"devices":devices,"training_gpu":{k:j.gpu for k,j in jobs.items() if k in train_specs},
                 "dependencies":{k:list(j.needs) for k,j in jobs.items()}})
     print(f"E1205: {len(training)} seed-{SEED} training jobs, GPUs {devices}. Report: {methods/'index.html'}",flush=True)
