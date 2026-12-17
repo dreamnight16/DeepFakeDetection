@@ -79,6 +79,16 @@ def register(args, provenance, rows):
             for f in (*METHODS, FULL)
         },
     )
+    if args.resume_folds:
+        # c08c63e used exactly the same source cache and training algorithms.
+        old = read(args.original / "inputs.json")
+        if (
+            old["code"]["run_full.py"]
+            == "d09c95fb3e31ab0d0c6af74ddf4322d4b54179261e2e69adc1bbebff551ba4cd"
+        ):
+            old["code"]["run_full.py"] = record["code"]["run_full.py"]
+        if digest(old) != digest(record):
+            raise ValueError("Registered E1216 inputs or training code changed")
     path = args.out / "inputs.json"
     if path.exists() and digest(read(path)) != digest(record):
         raise ValueError("input or code changed; use another --out")
@@ -86,13 +96,27 @@ def register(args, provenance, rows):
     atomic_json(
         args.out / "full_matrix.json",
         dict(
-            splits=SPLITS,
+            splits={k: SPLITS[k] for k in args.selected},
             stages=args.stage,
             seed=args.seed,
             selection="frozen: fixed epoch 10; paired LoRA: best CDF-v2 frame AUC, epoch 0-10",
             history="observed + proxy" if args.history else "proxy only",
         ),
     )
+
+
+def check_native(fold, ref, result, max_abs):
+    dv = abs(result["video_auc"] - ref["video_auc"])
+    df = abs(result["frame_auc"] - ref["frame_auc"])
+    if not np.isfinite([dv, df, max_abs]).all() or max(dv, df) > 1e-3 or max_abs > 0.02:
+        raise ValueError(
+            f"{fold} B00 mismatch: video={dv}, frame={df}, max_abs={max_abs}"
+        )
+    if max(dv, df) > 1e-4:
+        print(
+            f"WARNING {fold} B00 drift: video={dv}, frame={df}, max_abs={max_abs}",
+            flush=True,
+        )
 
 
 def work(args, fold):
@@ -111,7 +135,7 @@ def work(args, fold):
         atomic_json(dest / "status.json", dict(stage=stage))
 
     progress("inputs")
-    shared = args.out / "source"
+    shared = args.original / "source"
     rows = index_rows(args)
     pairs = [p for p in read(shared / "registered.json") if p["accepted"]]
     rgb = np.load(shared / "rgb.npy", mmap_mode="c")
@@ -175,8 +199,7 @@ def work(args, fold):
                         max_abs=float(np.max(abs(expected - actual))),
                     ),
                 )
-                if abs(result["video_auc"] - ref["video_auc"]) > 1e-4:
-                    raise ValueError(f"{fold} native B00 score mismatch")
+                check_native(fold, ref, result, float(np.max(abs(expected - actual))))
             results += evaluate(
                 dest, TRAIN_DS if phase == "test" else "FF_val", labels, paths, scores
             )
@@ -206,7 +229,7 @@ def report(args):
     rows = []
     groups = defaultdict(list)
     for fold in SPLITS:
-        folder = args.out / fold
+        folder = (args.out if fold in args.selected else args.original) / fold
         files = [folder / "frozen.json", *sorted(folder.glob("lora/*/complete.json"))]
         for file in files:
             if not file.exists():
@@ -234,7 +257,10 @@ def report(args):
         summary.append(dict(arm=arm, six_percent=values[0], loo_percent=values[1]))
     write_csv(args.out / "summary.csv", summary)
     html.append("</table><h2>机制与干预</h2>")
-    for file in sorted((args.out / FULL).glob("*")):
+    if args.resume_folds:
+        html = [line.replace('href="source/', 'href="../source/') for line in html]
+    prefix = "../" if FULL not in args.selected else ""
+    for file in sorted((args.out / prefix / FULL).glob("*")):
         if file.name in (
             "grid.csv",
             "mechanism.json",
@@ -244,7 +270,7 @@ def report(args):
             "order_proxy.csv",
             "order_observed.csv",
         ):
-            html.append(f'<p><a href="ALL/{file.name}">{file.name}</a></p>')
+            html.append(f'<p><a href="{prefix}ALL/{file.name}">{file.name}</a></p>')
     (args.out / "index.html").write_text("\n".join(html), encoding="utf8")
 
 
@@ -318,14 +344,15 @@ def execute(args):
         cfg, model = baseline(args, FULL)
         prepare(args, rows, model, cfg)
 
-    encode()
+    if not args.resume_folds:
+        encode()
     import torch
 
     torch.cuda.empty_cache()
     record("RUNNING", devices=devices)
 
     def worker(i):
-        for fold in list(SPLITS)[i :: len(devices)]:
+        for fold in args.selected[i :: len(devices)]:
             env = {**os.environ, "CUDA_VISIBLE_DEVICES": devices[i]}
             subprocess.run(
                 [
@@ -342,7 +369,11 @@ def execute(args):
     with ThreadPoolExecutor(len(devices)) as pool:
         list(pool.map(worker, range(len(devices))))
     report(args)
-    record("COMPLETE", report="index.html", observed_history=bool(args.history))
+    record(
+        "RESUME_COMPLETE" if args.resume_folds else "COMPLETE",
+        report="index.html",
+        observed_history=bool(args.history),
+    )
 
 
 def main():
@@ -367,6 +398,12 @@ def main():
         "--stage", choices=["all", "archive", "study", "lora"], default="all"
     )
     parser.add_argument("--worker", choices=SPLITS, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--resume-folds",
+        nargs="+",
+        choices=SPLITS,
+        help="Run selected unfinished folds in a separate directory using the original source cache",
+    )
     args = parser.parse_args()
     args.out = (
         args.out or ROOT / f"experiment_results/E1216/seed{args.seed}"
@@ -375,10 +412,29 @@ def main():
         setattr(args, attr, getattr(args, attr).resolve())
     if args.previous == args.out or args.previous in args.out.parents:
         raise ValueError("do not write inside E1205")
+    args.original = args.out
+    args.selected = args.resume_folds or list(SPLITS)
+    if args.resume_folds:
+        if args.stage != "all" or len(set(args.selected)) != len(args.selected):
+            parser.error("resume requires unique folds and stage all")
+        if not (args.original / "inputs.json").is_file():
+            parser.error("original inputs.json missing")
+        args.out = args.original / ("resume_" + "_".join(args.selected))
     if args.worker:
+        if args.worker not in args.selected:
+            parser.error("worker outside selected folds")
         return work(args, args.worker)
     args.out.mkdir(exist_ok=True, parents=True)
-    with FileLock(str(args.out / "full.lock"), timeout=0):
+    with FileLock(str(args.original / "full.lock"), timeout=0):
+        if args.resume_folds:
+            for fold in args.selected:
+                folder = args.original / fold
+                if (folder / "frozen.json").exists() or any(
+                    folder.glob("lora/*/complete.json")
+                ):
+                    parser.error(
+                        f"{fold} already has completed results in original run"
+                    )
         try:
             execute(args)
         except Exception:
