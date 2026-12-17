@@ -79,18 +79,24 @@ def register(args, provenance, rows):
             for f in (*METHODS, FULL)
         },
     )
-    if args.resume_folds:
-        # c08c63e used exactly the same source cache and training algorithms.
-        old = read(args.original / "inputs.json")
-        if (
-            old["code"]["run_full.py"]
-            == "d09c95fb3e31ab0d0c6af74ddf4322d4b54179261e2e69adc1bbebff551ba4cd"
-        ):
+
+    def compatible(path):
+        old = read(path)
+        # These releases share observation, training and scoring code. Only
+        # allow the known runner changes, never ignore other file hashes.
+        if old["code"]["run_full.py"] in {
+            "d09c95fb3e31ab0d0c6af74ddf4322d4b54179261e2e69adc1bbebff551ba4cd",
+            "d25080bf941547fff9a12918e0bcd480d7490926f344d2e102000834e20befd8",
+        }:
             old["code"]["run_full.py"] = record["code"]["run_full.py"]
-        if digest(old) != digest(record):
-            raise ValueError("Registered E1216 inputs or training code changed")
+        return digest(old) == digest(record)
+
+    if args.resume_folds and not compatible(args.original / "inputs.json"):
+        raise ValueError("Registered E1216 inputs or training code changed")
     path = args.out / "inputs.json"
-    if path.exists() and digest(read(path)) != digest(record):
+    if path.exists() and not (
+        compatible(path) if args.resume_folds else digest(read(path)) == digest(record)
+    ):
         raise ValueError("input or code changed; use another --out")
     atomic_json(path, record)
     atomic_json(
@@ -119,6 +125,80 @@ def check_native(fold, ref, result, max_abs):
         )
 
 
+def verify_replay(args, fold, cfg, model, rows, rgb, b00, dest):
+    """Audit using the original E1205 batches. Keep E1216 probe inputs unchanged."""
+    from archive import stats
+    from e1201_capabilities import source_loader
+    from run_e1001 import export_scores
+    from scipy.special import expit
+
+    rec = attempt(args.previous, fold)
+    native = read(Path(rec["training_dir"]) / "eval_config.json")
+    config = {**cfg, "test_batchSize": native["test_batchSize"]}
+    with np.load(Path(rec["reference_dir"]) / TRAIN_DS / "frames.npz") as data:
+        paths = data["path"].tolist()
+        labels = data["labels"]
+        expected = data["cls_prob"]
+    test = {r["path"]: i for i, r in enumerate(rows) if r["split"] == "test"}
+    if len(paths) != len(test) or set(paths) != set(test):
+        raise ValueError("E1205 and E1216 FF++ test paths differ")
+    ids = np.array([test[path] for path in paths])
+    records = [rows[i] for i in ids]
+    if not np.array_equal(labels, [r["method"] != "FF-real" for r in records]):
+        raise ValueError("E1205 and E1216 FF++ labels differ")
+
+    def checked_batches():
+        for batch in source_loader(config, records):
+            x = batch["image"]
+            raw = x.permute(0, 2, 3, 1) * x.new_tensor(config["std"]) + x.new_tensor(
+                config["mean"]
+            )
+            pixels = (255 * raw).round().clamp(0, 255).byte().numpy()
+            if not np.array_equal(pixels, rgb[[test[path] for path in batch["path"]]]):
+                raise ValueError("E1216 cached RGB differs from E1205 loader")
+            yield batch
+
+    frames = export_scores(model, checked_batches(), auxiliary_enabled=False)
+    if frames["path"].tolist() != paths or not np.array_equal(frames["labels"], labels):
+        raise ValueError("E1205 replay row mismatch")
+    mask = np.array([r["method"] in ("FF-real", *SPLITS[fold][1]) for r in records])
+    videos = np.array([str(Path(p).parent) for p in paths])[mask]
+
+    def metrics(values):
+        return stats(labels[mask], values[mask], videos)
+
+    actual = frames["cls_prob"]
+    cached = expit(b00[ids])
+    ref = metrics(expected)
+    observed = metrics(actual)
+    delta = float(np.max(np.abs(expected - actual)))
+    drift = float(np.max(np.abs(expected[mask] - cached[mask])))
+    cache_metrics = metrics(cached)
+    atomic_json(
+        dest / "native_check.json",
+        dict(
+            reference=ref,
+            observed=observed,
+            max_abs=delta,
+            cached=cache_metrics,
+            cached_max_abs=drift,
+            rgb_verified=len(paths),
+            native_batch_size=config["test_batchSize"],
+        ),
+    )
+    check_native(fold, ref, observed, delta)
+    # Cache and native layout can differ. Limit aggregate drift as these
+    # cached logits also feed the reference regressors.
+    gap = max(abs(cache_metrics[k] - ref[k]) for k in ("frame_auc", "video_auc"))
+    if gap > 1e-3:
+        raise ValueError(f"{fold} E1216 cache AUC mismatch: {gap}")
+    if drift > 0.02 or gap > 1e-4:
+        print(
+            f"{fold}: cached B00 differs from native replay; see native_check.json",
+            flush=True,
+        )
+
+
 def work(args, fold):
     from observations import index_rows, baseline
     from study import Study, evaluate, b00_scores, external
@@ -142,12 +222,16 @@ def work(args, fold):
     cfg, model = baseline(args, fold if fold in METHODS else FULL)
     study = Study(args, rows, pairs, rgb, *SPLITS[fold], dest, args.seed)
     if args.stage in ("all", "study") and not (dest / "frozen.json").exists():
+        b00 = None
+        if not fold.startswith("train_"):
+            progress("native B00 replay")
+            b00 = b00_scores(args, cfg, model, rgb)
+            verify_replay(args, fold, cfg, model, rows, rgb, b00, dest)
         progress("frozen")
         base, aligned, normal, edited, paired_fake = [
             read_npz(shared / (k + ".npz"))
             for k in ("original", "aligned", "normal", "edited", "paired_fake")
         ]
-        b00 = None if fold.startswith("train_") else b00_scores(args, cfg, model, rgb)
         study.learn(base, aligned, normal, edited, paired_fake, b00)
         del paired_fake
         evidence(study, edited, aligned, normal)
@@ -174,32 +258,6 @@ def work(args, fold):
             )
             paths = [rows[i]["path"] for i in idx]
             labels = np.array([rows[i]["method"] != "FF-real" for i in idx], int)
-            if phase == "test" and b00 is not None:
-                reference = (
-                    Path(attempt(args.previous, fold)["reference_dir"])
-                    / TRAIN_DS
-                    / "frames.npz"
-                )
-                with np.load(reference) as source:
-                    known = dict(zip(source["path"], source["cls_prob"]))
-                from scipy.special import expit
-
-                expected = np.array([known[p] for p in paths])
-                actual = expit(scores["B00"])
-                from archive import stats
-
-                videos = np.array([str(Path(p).parent) for p in paths])
-                ref = stats(labels, expected, videos)
-                result = stats(labels, actual, videos)
-                atomic_json(
-                    dest / "native_check.json",
-                    dict(
-                        reference=ref,
-                        observed=result,
-                        max_abs=float(np.max(abs(expected - actual))),
-                    ),
-                )
-                check_native(fold, ref, result, float(np.max(abs(expected - actual))))
             results += evaluate(
                 dest, TRAIN_DS if phase == "test" else "FF_val", labels, paths, scores
             )
@@ -285,6 +343,39 @@ def gpu_ids():
     return ids[: len(SPLITS)]
 
 
+def dispatch(args, devices):
+    def worker(i):
+        failures = {}
+        for fold in args.selected[i :: len(devices)]:
+            env = {**os.environ, "CUDA_VISIBLE_DEVICES": devices[i]}
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    *sys.argv[1:],
+                    "--worker",
+                    fold,
+                ],
+                env=env,
+                check=False,
+            )
+
+            if proc.returncode:
+                failures[fold] = proc.returncode
+                print(
+                    f"{fold}: FAILED (exit {proc.returncode}); continuing independent folds",
+                    flush=True,
+                )
+        return failures
+
+    with ThreadPoolExecutor(len(devices)) as pool:
+        return {
+            k: v
+            for errors in pool.map(worker, range(len(devices)))
+            for k, v in errors.items()
+        }
+
+
 def execute(args):
     status = args.out / "full_status.json"
 
@@ -351,23 +442,11 @@ def execute(args):
     torch.cuda.empty_cache()
     record("RUNNING", devices=devices)
 
-    def worker(i):
-        for fold in args.selected[i :: len(devices)]:
-            env = {**os.environ, "CUDA_VISIBLE_DEVICES": devices[i]}
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).resolve()),
-                    *sys.argv[1:],
-                    "--worker",
-                    fold,
-                ],
-                env=env,
-                check=True,
-            )
-
-    with ThreadPoolExecutor(len(devices)) as pool:
-        list(pool.map(worker, range(len(devices))))
+    failures = dispatch(args, devices)
+    if failures:
+        record("INCOMPLETE", failed=failures, selected=args.selected)
+        print(f"Failed folds: {failures}", flush=True)
+        raise SystemExit(1)
     report(args)
     record(
         "RESUME_COMPLETE" if args.resume_folds else "COMPLETE",

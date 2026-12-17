@@ -20,7 +20,7 @@ CUDA_VISIBLE_DEVICES=0,1 python experiments/e1216/run_full.py
 ## 数据与对照
 
 - 每个视频取原生前八个索引帧，保留不足八帧的记录。按视频两端编号检查官方划分互斥。历史参照复算按第一个编号匹配，并另算第二编号对照。八帧平均 logit 与平均概率分列，四帧评估与另四帧参照穷举 70 种划分。参照可用时的结果仅在 archive 内报告。
-- 路径实验对两个候选来源检查同帧号、外围 ECC 平移配准。要求相关系数至少 0.80、每轴平移不超过 8 像素、两个有效候选分差至少 0.03。视频内来源冲突全部剔除。真、假各平移一半至共同坐标。source/pair_audit.csv 和 coverage.csv 记录覆盖率，匹配属于自动估计。原生测试保留全部样本。native_check.json 对照注册 B00 的对应行及 Video AUC。
+- 路径实验对两个候选来源检查同帧号、外围 ECC 平移配准。要求相关系数至少 0.80、每轴平移不超过 8 像素、两个有效候选分差至少 0.03。视频内来源冲突全部剔除。真、假各平移一半至共同坐标。source/pair_audit.csv 和 coverage.csv 记录覆盖率，匹配属于自动估计。原生测试保留全部样本。native_check.json 的 observed 使用 E1205 的原生加载器、归档帧顺序、批量及模型概率，cached 单列 E1216 缓存评分。逐帧核对路径、标签和恢复的 RGB。原生最大逐帧概率差超过 0.02、原生或缓存帧或视频 AUC 偏差超过 0.001 时中断该折。
 - ALL、四个单方法留出、train_swap 和 train_reenactment 两个编辑大类互留。大类互留不使用全四法 B00 检测响应。CLIP 提取关闭 LoRA，区域在编码前分离。仅训练集拟合标准化与各头，验证和测试分开。测试时不输入参考图。跨库仅在 ALL 执行，CDF-v2 参与 LoRA 选点，独立六库分别为 WDF、FFIW、DeepFakeDetection、DFDC、DFDCP、DeeperForensics-1.0。
 - 冻结头训练 11 轮，Adam 0.0002，批量 128，固定末轮。每个数据集的 NPZ 保存 path、labels 和各臂原始分数；统一 sigmoid 后按完整视频路径取均值。独立六库和留一四折等权。速度范数、恢复距离是诊断分数，无后验校准含义。
 - 完整训练每折 7 臂。paired_CE、A_relation、B_time、B_random、C_path、G_sham、H_dual 共用原生 Effort rank-4 Q/K/V/O LoRA、全连接二分类头、11×575 步、Adam 0.0002、权重衰减 0.0005。每步均匀抽方法再抽配对，有放回，前 10 对提供真帧，22 对提供假帧。不叠加原生随机增强。辅助损失权重 0.25，计算量随臂而异。每轮以 CDF-v2 帧 AUC 选最高权重。best.pt 只保存可训练参数，aux.pt 为关系辅助头。用同折 paired_CE 隔离目标变化。历史 B00 使用不同采样和增强，单列参考。
@@ -44,3 +44,13 @@ CUDA_VISIBLE_DEVICES=0,1 python experiments/e1216/run_full.py
 ## 可选的真实顺序观测
 
 传入 `--history history.csv`。表头为 `case,alpha,after,before,sham`，每行表示同一案例和强度下的三张已对齐的 224×224 RGB 图。after 为先编辑后处理，before 为先处理后编辑，sham 为经历可比制作流程但未实施目标编辑。路径相对 CSV。只做冻结测量，输出 ALL/order_observed.csv。缺少输入时 order.json 明示未提供真实观测，不用代理结果冒充。
+
+## 补跑未完成的折
+
+在原任务退出后使用原始 --out 和同一批参数。例如在默认目录下补跑五折可运行
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python -u experiments/e1216/run_full.py --resume-folds FF-F2F FF-FS FF-NT train_swap train_reenactment
+```
+
+复用原始 source，按所列顺序在原目录下新建 resume_ 开头的独立结果目录。汇总读取其他折原有结果。重复调用需保持折名与顺序一致。某折子进程失败时，其余独立折继续；队列结束后 full_status.json 标为 INCOMPLETE 并列出失败折，退出码为 1。全部选定折成功后标为 RESUME_COMPLETE。原始状态和已完成折不改写。
