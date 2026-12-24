@@ -144,7 +144,7 @@ def setup(args):
     return base, cfg, evaluation
 
 
-def train(args):
+def train(args, *, entry=HERE / "method_native.py", trainable_count=788482, extra_sources=()):
     import yaml
     from filelock import FileLock
     base, cfg, evaluation = setup(args)
@@ -154,7 +154,7 @@ def train(args):
     signature = digest({"cfg": cfg, "implementation": {p.name: file_digest(p) for p in
                         [HERE / name for name in ("methods.py", "method_native.py", "method_data.py",
                                                  "method_generator.py", "method_ops.py")] + [HERE.parent / "e1201_train.py",
-                         ROOT / "training/train.py", ROOT / "training/trainer/trainer_v2.py"]}})
+                         ROOT / "training/train.py", ROOT / "training/trainer/trainer_v2.py"] + list(extra_sources)}})
     parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(parent / ".job.lock"), timeout=0):
         for p in sorted(parent.glob("attempt_*/training.json"), reverse=True):
@@ -164,7 +164,7 @@ def train(args):
                 sel = selected_cdf(prior)
                 require_hash(sel["checkpoint"], sel["checkpoint_sha256"])
                 print(p.parent)
-                return
+                return p.parent
         dest = parent / datetime.now().strftime("attempt_%Y%m%d_%H%M%S_%f")
         dest.mkdir()
         cfg.update(log_dir=str(dest / "native_logs"), e1119_record_dir=str(dest))
@@ -177,14 +177,14 @@ def train(args):
         atomic_json(dest / "task.json", {"status": "RUNNING", "signature": signature})
         try:
             with (dest / "train.log").open("w", encoding="utf8") as log:
-                subprocess.run([sys.executable, str(HERE / "method_native.py"),
+                subprocess.run([sys.executable, str(entry),
                                 "--detector_path", str(dest / "train.yaml"), "--train_dataset", TRAIN_DS,
                                 "--test_dataset", VAL_DS, "--dataset_json_folder", cfg["dataset_json_folder"],
                                 "--data_root", cfg["rgb_root_override"]], cwd=ROOT, env=env,
                                stdout=log, stderr=subprocess.STDOUT, check=True)
             protocol = read(dest / "training_protocol.json")
             expected = {"steps_per_epoch": 575, "total_steps": 6325, "real_per_batch": 10,
-                        "fake_per_batch": 22, "trainable_count": 788482}
+                        "fake_per_batch": 22, "trainable_count": trainable_count}
             if args.arm == "GeneratorCE":
                 expected["trainable_count"] += (len(cfg["e1205_classes"]) - 2) * 1025
             if any(protocol[k] != v for k, v in expected.items()):
@@ -208,9 +208,10 @@ def train(args):
             atomic_json(dest / "task.json", {"status": "FAILED", "error": traceback.format_exc()})
             raise
     print(dest)
+    return dest
 
 
-def evaluate(args):
+def evaluate(args, *, model_factory=None):
     import torch
     from e1201_eval import evaluate as export, matched_metrics
     from experiment_utils import DETECTOR, DEVICE
@@ -226,7 +227,7 @@ def evaluate(args):
     sel = selected_cdf(record)
     require_hash(sel["checkpoint"], sel["checkpoint_sha256"])
     from method_generator import build_for_eval, MethodPredictions
-    model = build_for_eval(config, record, DETECTOR).to(DEVICE)
+    model = (model_factory or build_for_eval)(config, record, DETECTOR).to(DEVICE)
     state = torch.load(sel["checkpoint"], map_location="cpu", weights_only=True)
     restore_anchors(model, state)
     del state

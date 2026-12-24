@@ -163,7 +163,7 @@ class MethodTrainer(native.Trainer):
         return metrics
 
 
-if __name__ == "__main__":
+def run_native(trainer=MethodTrainer):
     native.DETECTOR.register_module(module_name=GENERATOR_MODEL)(detector_type(native.DETECTOR["effort"]))
     original_loader = native.prepare_training_data
     original_test = native.prepare_testing_data
@@ -188,7 +188,11 @@ if __name__ == "__main__":
         # Every fold uses the same registered CDF metadata. Its training loader keeps its own index.
         return cdf_loader(config, original_test)
 
-    native.Trainer = MethodTrainer
+    native.Trainer = trainer
     native.prepare_training_data = prepare_training_data
     native.prepare_testing_data = prepare_testing_data
     native.main()
+
+
+if __name__ == "__main__":
+    run_native()

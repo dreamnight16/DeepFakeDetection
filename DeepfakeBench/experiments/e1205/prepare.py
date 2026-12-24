@@ -31,7 +31,7 @@ def registry_inputs(registry):
     return inputs
 
 
-def initialize(registry, rgb, metadata, clip):
+def initialize(registry, rgb, metadata, clip, *, test_frames=8):
     """Publish an entire registry atomically. Same-run resume reuses registered RGB fingerprints."""
     registry = Path(registry).resolve()
     paths = {}
@@ -44,6 +44,8 @@ def initialize(registry, rgb, metadata, clip):
     with FileLock(str(registry.parent / (registry.name + ".lock"))):
         if (registry / "inputs.json").exists():
             registered = registry_inputs(registry)
+            if registered.get("test_frames", 8) != test_frames:
+                raise ValueError("Frame protocol changed; use a fresh registry")
             if registered["paths"] != paths:
                 raise ValueError("Input locations changed; use a new E1205 output directory")
             for name, sha in registered["dataset_json_sha256"].items():
@@ -67,7 +69,12 @@ def initialize(registry, rgb, metadata, clip):
                                clip_pretrained_path=paths["clip"])
         # This factory merges effort.yaml with the native train/test YAML and B00 settings.
         train, evaluation = build_training_config(args, "B0_NATIVE", registry, experiment_utils, steps=None)
+        if test_frames != 8:
+            for cfg in (train, evaluation):
+                cfg["frame_num"] = {"train": 8, "test": test_frames}
         identity = input_identity(args, train, evaluation)
+        if test_frames != 8:
+            identity["test_frames"] = test_frames
         for dataset in (TRAIN_DS + ":train", *TEST_DS):
             entry = identity["native_rgb"][dataset]
             if entry.get("missing_files") != 0 or not entry.get("frames"):
@@ -75,7 +82,7 @@ def initialize(registry, rgb, metadata, clip):
         with TemporaryDirectory(prefix=".e1205-inputs-", dir=registry.parent) as temp:
             # The outer temporary folder may be cleaned after a successful rename.
             stage = Path(temp) / "registry"
-            manifests = prepare_inputs(stage, args.dataset_json_folder)
+            manifests = prepare_inputs(stage, args.dataset_json_folder, test_frames=test_frames)
             identity.update(registry_version=REGISTRY_VERSION, seed=SEED, fold_manifests=manifests)
             for fold in FOLDS:
                 for phase, cfg in (("train", train), ("eval", evaluation)):

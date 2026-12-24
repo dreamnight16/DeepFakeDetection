@@ -109,7 +109,7 @@ def paired_rows(index, fold):
     return dict(zip(("fit", "holdout"), fields))
 
 
-def evaluation_records(index, phase, methods):
+def evaluation_records(index, phase, methods, *, limit=8):
     clips = clip_maps(index, phase, methods)
     ids = sorted(set.intersection(*(set(clips[m]) for m in methods)))
     ids = [k for k in ids if k.split("_")[0] in clips["FF-real"]]
@@ -120,7 +120,7 @@ def evaluation_records(index, phase, methods):
     for k, real in zip(ids, real_ids):
         for method, identifier in (("FF-real", real), *((m, k) for m in methods)):
             clip = clips[method][identifier]
-            paths = clip["frames"][:8]
+            paths = clip["frames"][:limit]
             parents = {canonical(f).rsplit("/", 1)[0] for f in paths}
             if len(parents) != 1:
                 raise ValueError(f"Invalid video path at {phase}/{method}/{identifier}")
@@ -129,7 +129,7 @@ def evaluation_records(index, phase, methods):
     return records
 
 
-def prepare_inputs(folder, source):
+def prepare_inputs(folder, source, *, test_frames=8):
     path = source / f"{TRAIN_DS}.json"
     index = read(path)[TRAIN_DS]
     train, val, test = ({source_id for method in METHODS for key in index[method][phase]["c23"]
@@ -151,7 +151,7 @@ def prepare_inputs(folder, source):
         manifest = {"fold": fold, "methods": methods, "source_sha256": file_digest(path),
                     "train_index_sha256": file_digest(train_path), **paired_rows(index, fold),
                     "validation": evaluation_records(index, "val", methods),
-                    "test": evaluation_records(index, "test", METHODS)}
+                    "test": evaluation_records(index, "test", METHODS, limit=test_frames)}
         atomic_json(dest / "manifest.json", manifest)
         manifests[fold] = digest(manifest)
     return manifests
